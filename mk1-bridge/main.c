@@ -38,8 +38,6 @@ extern char **environ;
 //   led.log     — every LED IPC command and EP1 output
 //   display.log — every display IPC command
 //   buttons.log — pad/button events from USB
-//
-// Each category also writes to stderr for live terminal monitoring.
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -137,10 +135,7 @@ static void vlog_write(log_file_t *log, bool to_stderr, const char *fmt, va_list
         }
     }
 
-    if (to_stderr) {
-        fwrite(line, 1, (size_t)needed, stderr);
-        fputc('\n', stderr);
-    }
+    (void)to_stderr;
 
     if (line != stack_buf) free(line);
 }

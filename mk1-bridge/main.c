@@ -114,8 +114,6 @@ static void vlog_write(log_file_t *log, bool to_stderr, const char *fmt, va_list
     char stack_buf[1024];
     char *line = stack_buf;
 
-    (void)to_stderr;
-
     va_copy(measure_args, args);
     needed = vsnprintf(NULL, 0, fmt, measure_args);
     va_end(measure_args);
@@ -137,6 +135,11 @@ static void vlog_write(log_file_t *log, bool to_stderr, const char *fmt, va_list
             fputc('\n', log->fp);
             fflush(log->fp);
         }
+    }
+
+    if (to_stderr) {
+        fwrite(line, 1, (size_t)needed, stderr);
+        fputc('\n', stderr);
     }
 
     if (line != stack_buf) free(line);

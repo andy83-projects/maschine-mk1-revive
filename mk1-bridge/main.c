@@ -3522,9 +3522,13 @@ int main(int argc, char **argv)
         mk1_server_stop(g_bridge.srv);
     }
     if (g_bridge.usb) {
-        // Clear all LEDs (including backlight at phys[0]) before closing.
-        uint8_t leds_off[33] = { 0x0c }; // cmd=0x0c, all phys positions = 0
-        mk1_device_write_endpoint(g_bridge.usb, 0x01, leds_off, sizeof(leds_off));
+        // Clear all LEDs before closing — send both packets so every position is zeroed.
+        // Packet A (offset=0x00): pads and scene-row buttons (device positions 0..30).
+        // Packet B (offset=0x1e): groups, transport, display buttons, LCD backlight (30..62).
+        uint8_t packet_a[33] = { 0x0c, 0x00 };
+        uint8_t packet_b[33] = { 0x0c, 0x1e };
+        mk1_device_write_endpoint(g_bridge.usb, 0x01, packet_a, sizeof(packet_a));
+        mk1_device_write_endpoint(g_bridge.usb, 0x01, packet_b, sizeof(packet_b));
         mk1_device_stop(g_bridge.usb);
         mk1_device_close(g_bridge.usb);
     }

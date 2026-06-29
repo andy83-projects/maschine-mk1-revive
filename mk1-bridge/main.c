@@ -3285,9 +3285,9 @@ static bool device_open_and_init(bridge_t *br)
     // Maschine only repaints on a state change, so without this the display shows
     // stale pixels until the user does something in the app.
     {
-        static const uint8_t k_black[MK1_DISPLAY_FB_BYTES];
-        mk1_set_display(br->usb, 0x00, k_black, sizeof(k_black));
-        mk1_set_display(br->usb, 0x02, k_black, sizeof(k_black));
+        static const uint8_t k_black[DISPLAY_FB_BYTES];
+        send_fb_to_display(br, 0x00, k_black);
+        send_fb_to_display(br, 0x02, k_black);
     }
 
     // Turn on display backlight. The init sequence clears DIMM_LEDS to all zeros

@@ -61,6 +61,7 @@ struct mk1_device {
     IOUSBInterfaceInterface **interface;
     UInt8                    input_pipes[MK1_MAX_INPUT_PIPES];
     UInt8                    output_pipes[MK1_MAX_OUTPUT_PIPES];
+    UInt8                    output_pipe_by_endpoint[16];  // endpoint number (0..15) -> pipe ref, 0 = none
     UInt8                    input_pipe_count;
     UInt8                    output_pipe_count;
     bool                     device_open;
@@ -1697,7 +1698,9 @@ static void mk1_device_dispatch_input_report(mk1_pipe_reader_t *reader,
             int32_t  delta  = (int32_t)norm - (int32_t)dev->pad_baseline[i];
             pads[i].index    = i;
             pads[i].pressure = (uint16_t)(delta <= 0 ? 0 : (delta > 4095 ? 4095 : delta));
-            if (pads[i].pressure > 300) {
+            // Trace-gated: at ~700 Hz this fires on every report while a pad is
+            // held, which floods stderr and burns CPU during normal play.
+            if (dev->trace_reports && pads[i].pressure > 300) {
                 fprintf(stderr,
                         "[mk1-usb] high-pressure pad=%u pressure=%u raw=0x%04x dup=0x%04x norm=0x%04x baseline=0x%04x phase=%u\n",
                         i, pads[i].pressure, raw, dup, norm, dev->pad_baseline[i], phase);
@@ -2007,6 +2010,7 @@ static bool enumerate_pipes(mk1_device_t *dev)
     dev->output_pipe_count = 0;
     memset(dev->input_pipes, 0, sizeof(dev->input_pipes));
     memset(dev->output_pipes, 0, sizeof(dev->output_pipes));
+    memset(dev->output_pipe_by_endpoint, 0, sizeof(dev->output_pipe_by_endpoint));
 
     for (UInt8 pipe_ref = 1; pipe_ref <= endpoint_count; pipe_ref++) {
         UInt8 direction = 0;
@@ -2045,6 +2049,10 @@ static bool enumerate_pipes(mk1_device_t *dev)
         if (direction == 0 && (transfer_type == 2 || transfer_type == 3)) {
             if (dev->output_pipe_count < MK1_MAX_OUTPUT_PIPES) {
                 dev->output_pipes[dev->output_pipe_count++] = pipe_ref;
+            }
+            if (endpoint_number < sizeof(dev->output_pipe_by_endpoint) &&
+                dev->output_pipe_by_endpoint[endpoint_number] == 0) {
+                dev->output_pipe_by_endpoint[endpoint_number] = pipe_ref;
             }
         }
     }
@@ -2234,6 +2242,13 @@ bool mk1_device_get_serial(const mk1_device_t *dev, char *serial, size_t len)
 static UInt8 find_output_pipe_for_endpoint(const mk1_device_t *dev, UInt8 endpoint_number)
 {
     if (!dev || !dev->interface) return 0;
+
+    // Fast path: mapping cached at enumerate_pipes() time (writes are per-chunk,
+    // so this runs for every EP1/EP8 transfer).
+    if (endpoint_number < sizeof(dev->output_pipe_by_endpoint) &&
+        dev->output_pipe_by_endpoint[endpoint_number] != 0) {
+        return dev->output_pipe_by_endpoint[endpoint_number];
+    }
 
     for (UInt8 i = 0; i < dev->output_pipe_count; i++) {
         UInt8 pipe_ref = dev->output_pipes[i];

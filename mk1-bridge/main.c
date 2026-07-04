@@ -253,6 +253,12 @@ typedef struct {
 static bridge_t g_bridge;
 static volatile int g_running = 1;
 static uint16_t g_led_pad_pressure[16]   = {0};  // live pad state used for synthetic rubber LEDs
+// g_led_state_lock guards g_led_autowrite_pressed and g_last_led_logical[_len],
+// which are touched from the IPC server thread (forward_led), the USB read
+// thread (on_button -> refresh_led_from_cache), and the main queue
+// (show_disconnected_led_state). It also serializes emit_led_state so the
+// EP1 packet A/B pair from one caller cannot interleave with another's.
+static pthread_mutex_t g_led_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_led_autowrite_pressed = false;
 static uint8_t g_last_led_logical[128] = {0};
 static size_t g_last_led_logical_len = 0;
@@ -1554,6 +1560,8 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
         return;
     }
 
+    pthread_mutex_lock(&g_led_state_lock);
+
     for (size_t i = 32; i < full_len && i < 57; i++) {
         if (led_logical[i] == 0) continue;
         if (i >= 37 && i <= 52) continue; // rubber pad range (logical[37..52] = pads 1..16)
@@ -1789,6 +1797,8 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
     if (!mk1_device_write_endpoint(br->usb, 0x01, packet_b, 33)) {
         LLOG("EP1 B write FAILED");
     }
+
+    pthread_mutex_unlock(&g_led_state_lock);
 }
 
 static void forward_led(bridge_t *br, const uint8_t *raw_msg, size_t raw_len)
@@ -1829,11 +1839,13 @@ static void forward_led(bridge_t *br, const uint8_t *raw_msg, size_t raw_len)
     }
 
     const size_t cache_len = full_len < sizeof(g_last_led_logical) ? full_len : sizeof(g_last_led_logical);
+    pthread_mutex_lock(&g_led_state_lock);
     memcpy(g_last_led_logical, led_logical, cache_len);
     if (cache_len < sizeof(g_last_led_logical)) {
         memset(g_last_led_logical + cache_len, 0, sizeof(g_last_led_logical) - cache_len);
     }
     g_last_led_logical_len = cache_len;
+    pthread_mutex_unlock(&g_led_state_lock);
 
     if (full_len >= 32) {
         char delta[512];
@@ -1875,10 +1887,20 @@ static void forward_led(bridge_t *br, const uint8_t *raw_msg, size_t raw_len)
 
 static void refresh_led_from_cache(bridge_t *br)
 {
+    uint8_t snapshot[sizeof(g_last_led_logical)];
+    size_t snapshot_len;
+
     if (!br || !br->usb) return;
-    if (g_last_led_logical_len < 32) return;
-    LLOG("refreshing LEDs from cached logical state (len=%zu)", g_last_led_logical_len);
-    emit_led_state(br, g_last_led_logical, g_last_led_logical_len);
+
+    // Copy under the lock; emit_led_state re-acquires it, so don't hold it here.
+    pthread_mutex_lock(&g_led_state_lock);
+    snapshot_len = g_last_led_logical_len;
+    memcpy(snapshot, g_last_led_logical, sizeof(snapshot));
+    pthread_mutex_unlock(&g_led_state_lock);
+
+    if (snapshot_len < 32) return;
+    LLOG("refreshing LEDs from cached logical state (len=%zu)", snapshot_len);
+    emit_led_state(br, snapshot, snapshot_len);
 }
 
 static void show_disconnected_led_state(bridge_t *br)
@@ -1887,6 +1909,8 @@ static void show_disconnected_led_state(bridge_t *br)
 
     enum { CONTROL_LOGICAL_INDEX = 47 };
     uint8_t led_logical[128] = {0};
+
+    pthread_mutex_lock(&g_led_state_lock);
     size_t logical_len = g_last_led_logical_len;
     if (logical_len <= CONTROL_LOGICAL_INDEX) logical_len = CONTROL_LOGICAL_INDEX + 1;
     if (logical_len > sizeof(led_logical)) logical_len = sizeof(led_logical);
@@ -1903,6 +1927,7 @@ static void show_disconnected_led_state(bridge_t *br)
         memset(g_last_led_logical + logical_len, 0, sizeof(g_last_led_logical) - logical_len);
     }
     g_last_led_logical_len = logical_len;
+    pthread_mutex_unlock(&g_led_state_lock);
 
     LLOG("showing disconnected LED state: Control only");
     emit_led_state(br, led_logical, logical_len);
@@ -2079,6 +2104,7 @@ static void on_pad(const mk1_pad_event_t *pads, uint8_t count, void *ctx)
 
     for (uint8_t i = 0; i < count && i < 16; i++) {
         uint32_t idx      = pads[i].index;    // EP4 pair == IPC pad_index (confirmed)
+        if (idx >= 16) continue;              // guards the per-pad state arrays below
         uint16_t pressure = pads[i].pressure;
         uint16_t prev     = g_prev_pressure[idx];
         // was_active is true only if a hit_on was actually sent (g_sent_pressure > 0).
@@ -2155,10 +2181,8 @@ static void on_pad(const mk1_pad_event_t *pads, uint8_t count, void *ctx)
             }
         }
 
-        if (idx < 16) {
-            g_prev_pressure[idx] = pressure;
-            g_led_pad_pressure[idx] = pressure;
-        }
+        g_prev_pressure[idx] = pressure;
+        g_led_pad_pressure[idx] = pressure;
     }
 }
 
@@ -2188,10 +2212,11 @@ static void on_button(const mk1_button_event_t *ev, void *ctx)
         BTNLOG("button control_index=0x%x pressed=%u", control_index, pressed);
         if (control_index == 0x1c) {
             bool new_pressed = (pressed != 0);
-            if (g_led_autowrite_pressed != new_pressed) {
-                g_led_autowrite_pressed = new_pressed;
-                refresh_led_from_cache(br);
-            }
+            pthread_mutex_lock(&g_led_state_lock);
+            bool changed = (g_led_autowrite_pressed != new_pressed);
+            if (changed) g_led_autowrite_pressed = new_pressed;
+            pthread_mutex_unlock(&g_led_state_lock);
+            if (changed) refresh_led_from_cache(br);
         }
     }
 

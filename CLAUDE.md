@@ -62,33 +62,17 @@ for the LED IPC→EP1 payload translation.
 - Wire format: **offset-based**, two packets per full update:
   - `{ 0x0c, offset, led[0], led[1], ... }` — byte[1] is the start position in the device's LED array
   - **Packet A** (33 bytes): `{ 0x0c, 0x00, led[0..30] }` — device positions 0..30
-  - **Packet B** (34 bytes): `{ 0x0c, 0x1e, led[0..32] }` — device positions 30..62
+  - **Packet B** (33 bytes): `{ 0x0c, 0x1e, device_leds[31..61] }`
 - `sendCommand` in the kext rejects payloads `>= 0x40` (64 bytes); both packets are well within limit
 - LED stability requires a live EP1 command-reply loop (`commandReplyDispatch` in kext
   continuously re-arms EP1-in reads; without this, repeated writes may stall)
-- **Note**: our bridge previously sent only Packet B with byte[1]=0x1e misidentified as a "control
-  register". It is an offset. Packet A was missing, which is why pad rubber LEDs and scene-row
-  buttons (Mute/Solo/Scene/Pattern/etc.) were never lit.
 
-#### IPC → EP1 LED pipeline (confirmed from bridge logs 2026-04-06)
-IPC `NI_CMD_LED` (0x036c7500) message layout:
-```
-bytes[0..3]  = msg_type (NI_CMD_LED)
-bytes[4..7]  = led_len  (LE uint32, observed = 57)
-bytes[8..39] = logical[0..31]  — button/group/transport brightness ← remap via hw_by_logical
-bytes[40..43]= logical[32..35] — unused (other NI device slots)
-bytes[44..59]= logical[36..51] — pad rubber LED brightness for pads 1–16
-               logical[N+36] = pad N brightness (N=1..16, i.e. logical[37]=pad1, logical[52]=pad16)
-```
-Send **two EP1 packets** per LED update:
-- **Packet B** (34 bytes, offset=0x1E): Apply `hw_by_logical` remap for logical[0..31] → groups/transport/display buttons
-- **Packet A** (33 bytes, offset=0x00): Map logical[37+K] → slot `(3-K%4)+(K/4)*4` for pad rubber LEDs; scene-row button mapping TBD from learn pass
-
-**Note**: The IPC payload offset changed between Maschine versions. Old Maschine (Intel/pcap era)
-placed pad rubber data at logical[17..31] (within 32 bytes, so old 33-byte EP1 packets worked).
-Current Maschine (Apple Silicon) places rubber data at logical[37..52] — confirmed from led.log
-velocity-flash correlation: pressing pad 3 flashes both logical[3] (Group G button) and
-logical[39] (pad 3 rubber) to 0x3f simultaneously.
+#### IPC → EP1 LED pipeline
+IPC `NI_CMD_LED` (0x036c7500): bytes[0..3] = msg_type, bytes[4..7] = led_len (LE uint32,
+observed 57), then the logical[] brightness array from byte 8. `forward_led` in
+`mk1-bridge/main.c` is the authoritative logical → device mapping: it builds one 62-slot
+`device_leds[]` array (CABL's `m_leds[62]` model) and slices it into Packet A and Packet B.
+Read the mapping there; it is still changing as the learn pass confirms slots.
 
 #### Confirmed physical EP1 position → hardware (0-indexed)
 
@@ -128,32 +112,6 @@ logical[39] (pad 3 rubber) to 0x3f simultaneously.
 |  9      | Group D              | 27      | Note Repeat          |
 | 10      | Skip                 | 27      | LCD backlight (0x5c) |
 
-#### Logical IPC index → physical EP1 position
-Button/group/transport LEDs via `hw_by_logical[32]` in `mk1-bridge/main.c`:
-```
-logical[0]  → phys[0]   (0x1e control reg)
-logical[1]  → phys[4]   = Restart
-logical[2]  → phys[3]   = Group H
-logical[3]  → phys[2]   = Group G
-logical[4]  → phys[1]   = dead/no LED
-logical[5]  → phys[8]   = Group C
-logical[6]  → phys[7]   = Group F
-logical[7]  → phys[6]   = Group E
-logical[8]  → phys[5]   = Left navigation
-logical[9]  → phys[12]  = Group A
-logical[10] → phys[11]  = Auto Write
-logical[11] → phys[10]  = Skip
-logical[12] → phys[9]   = Group D
-logical[13] → phys[16]  = Modules Left
-logical[14] → phys[15]  = Sampling
-logical[15] → phys[14]  = Browse
-logical[16] → phys[13]  = Group B
-logical[17..31] → phys[17..31] (identity; unused — pad rubbers are at logical[37..52])
-```
-Pad rubber LEDs (direct, no remap table):
-```
-logical[37+K] → phys[17+K]  for K=0..15  (pad 1..16 rubber LEDs → phys[17..32])
-```
 
 #### LED brightness tiers (from Frida trace of real NIHA)
 Firmware uses three discrete levels, not a linear 0–255 scale:
@@ -183,7 +141,7 @@ Max payload per transfer: **508 bytes** (`0x1FC`).
 0x15, 0x00, 0x54   → set col  address range: 0–84  (85 col-addresses × 2px = 170px)
 ```
 
-### Full display init sequence (17 commands, both displays identical)
+### Full display init sequence (18 commands, both displays identical)
 Sent to display 0x00 first, then 0x02. Each command via `mk1_set_display()`:
 ```c
 { 1, { 0x30 } },              // enter extension set (SEC)
@@ -199,10 +157,11 @@ Sent to display 0x00 first, then 0x02. Each command via `mk1_set_display()`:
 { 4, { 0x32, 0x00, 0x00, 0x05 } }, // scroll/scan config
 { 1, { 0x34 } },              // scroll off / display enable
 { 1, { 0x30 } },              // re-enter extension set
-{ 4, { 0xbc, 0x00, 0x00, 0x02 } }, // data scan direction
+{ 4, { 0xbc, 0x02, 0x01, 0x01 } }, // data scan direction: UI mode (0x00,0x00,0x02 is animation)
 { 3, { 0x75, 0x00, 0x3f } },  // row address range: 0–63
 { 3, { 0x15, 0x00, 0x54 } },  // col address range: 0–84
 { 3, { 0x81, 0x20, 0x02 } },  // electronic volume final (contrast = 0x20)
+{ 1, { 0xaf } },              // display ON — without it output stays disabled
 ```
 
 ### Framebuffer write
@@ -321,13 +280,13 @@ xcodebuild -project maschine-mk1-revive.xcodeproj -scheme mk1-bridge -configurat
 
 ## Key source locations
 
-- `mk1-usb/mk1_device.c` — USB logic; `mk1_device_init_hardware()` ~line 1371; `mk1_set_display()` ~line 1654; `mk1_set_led()` ~line 1642; `find_matching_usb_service()` ~line 891
+- `mk1-usb/mk1_device.c` — USB logic: `mk1_device_init_hardware()`, `mk1_set_display()`, `mk1_set_led()`, `find_matching_usb_service()`
 - `mk1-usb/mk1_device.h` — display constants, selector enum
 - `mk1-ipc/mk1_ipc.h` — all IPC message type constants
 - `mk1-ipc/mk1_ipc.c` — CFMessagePort server/client
 - `mk1-bridge/main.c` — bridge entry point; `forward_display` and `forward_led` implemented
 - `mk1-bridge/mk1_server.c` — NIHA impersonation server (full handshake)
-- `mk1-shim/mk1_shim.c` — reference: `mk1_shim_remap_led_payload` at ~line 400
+- `mk1-shim/mk1_shim.c` — reference: `mk1_shim_remap_led_payload`
 - `docs/PLAN.md` — implementation roadmap with confidence levels
 
 ## Known open issue: display backlight toggles on button presses
@@ -335,13 +294,12 @@ xcodebuild -project maschine-mk1-revive.xcodeproj -scheme mk1-bridge -configurat
 Both displays simultaneously go dark for ~1 frame when screen-area or group buttons are
 pressed (view transitions). Pixel content is preserved — only the physical backlight LED
 toggles. Confirmed NOT caused by: `0xaf` re-assertion after RAMWR, all-black frame skipping,
-phys[1] forcing in DIMM_LEDS, `0x30` before address window. See `docs/HANDOFF-2026-04-08.md`
-for full diagnosis and leading hypotheses.
+phys[1] forcing in DIMM_LEDS, `0x30` before address window.
 
 ### EP8 steady-state frame write (confirmed from pcap)
 Do NOT add `0x30` before the address window in `forward_display`. The real NIHA sends:
 `0x75 0x00 0x3f`, `0x15 0x00 0x54`, then RAMWR — no `0x30` prefix for steady-state frames.
-`0xaf` is sent after the FIRST RAMWR only (one-time), not on every frame.
+`0xaf` is sent once, as the last init command; steady-state frames don't resend it.
 
 ## Do not
 

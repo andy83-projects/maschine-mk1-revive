@@ -254,9 +254,8 @@ static bridge_t g_bridge;
 static volatile int g_running = 1;
 static uint16_t g_led_pad_pressure[16]   = {0};  // live pad state used for synthetic rubber LEDs
 // g_led_state_lock guards g_led_autowrite_pressed and g_last_led_logical[_len],
-// which are touched from the IPC server thread (forward_led), the USB read
-// thread (on_button -> refresh_led_from_cache), and the main queue
-// (show_disconnected_led_state). It also serializes emit_led_state so the
+// which are touched from the main thread (forward_led, refresh_led_from_cache,
+// show_disconnected_led_state) and the USB read thread (on_button). It also serializes emit_led_state so the
 // EP1 packet A/B pair from one caller cannot interleave with another's.
 static pthread_mutex_t g_led_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_led_autowrite_pressed = false;
@@ -2075,7 +2074,7 @@ static bool send_pad_record(mk1_server_t *srv,
 
     uint64_t start_ns = timing_now_ns();
     bool ok = mk1_server_send_event(srv, buf, sizeof(buf));
-    TLOG("ipc-tx pad idx=%u ev=%u ok=%d dur_us=%llu value=%.4f hw_ts_ns=%llu",
+    TLOG("ipc-queue pad idx=%u ev=%u ok=%d dur_us=%llu value=%.4f hw_ts_ns=%llu",
          pad_index,
          event_type,
          ok ? 1 : 0,
@@ -2204,6 +2203,14 @@ static void on_button(const mk1_button_event_t *ev, void *ctx)
         BTNLOG("button event len=%zu type=0x%08x", ev->len, msg_type);
     }
 
+    uint64_t start_ns = timing_now_ns();
+    bool ok = mk1_server_send_event(br->srv, ev->raw, ev->len);
+    TLOG("ipc-queue button type=0x%08x len=%zu ok=%d dur_us=%llu",
+         msg_type,
+         ev->len,
+         ok ? 1 : 0,
+         (unsigned long long)((timing_now_ns() - start_ns) / 1000ULL));
+
     if (msg_type == NI_EVT_BTN_DATA && ev->len >= 24) {
         uint32_t control_index = 0;
         uint32_t pressed = 0;
@@ -2216,17 +2223,14 @@ static void on_button(const mk1_button_event_t *ev, void *ctx)
             bool changed = (g_led_autowrite_pressed != new_pressed);
             if (changed) g_led_autowrite_pressed = new_pressed;
             pthread_mutex_unlock(&g_led_state_lock);
-            if (changed) refresh_led_from_cache(br);
+            // Never write to USB from this (EP1 read) thread: the device acks each
+            // LED packet on EP1-in, and with nobody reading those acks the write
+            // blocks forever and takes every other USB user down with it.
+            if (changed) {
+                dispatch_async(dispatch_get_main_queue(), ^{ refresh_led_from_cache(br); });
+            }
         }
     }
-
-    uint64_t start_ns = timing_now_ns();
-    bool ok = mk1_server_send_event(br->srv, ev->raw, ev->len);
-    TLOG("ipc-tx button type=0x%08x len=%zu ok=%d dur_us=%llu",
-         msg_type,
-         ev->len,
-         ok ? 1 : 0,
-         (unsigned long long)((timing_now_ns() - start_ns) / 1000ULL));
 }
 
 static void on_midi(const mk1_midi_event_t *ev, void *ctx)
@@ -3543,9 +3547,7 @@ int main(int argc, char **argv)
     }
     stop_cat_animation();
     mk1_hotplug_stop(g_bridge.hotplug);
-    if (g_bridge.srv) {
-        mk1_server_stop(g_bridge.srv);
-    }
+    // Stop USB before the server: the read threads push events into it.
     if (g_bridge.usb) {
         // Clear all LEDs before closing — send both packets so every position is zeroed.
         // Packet A (offset=0x00): pads and scene-row buttons (device positions 0..30).
@@ -3556,6 +3558,11 @@ int main(int argc, char **argv)
         mk1_device_write_endpoint(g_bridge.usb, 0x01, packet_b, sizeof(packet_b));
         mk1_device_stop(g_bridge.usb);
         mk1_device_close(g_bridge.usb);
+        g_bridge.usb = NULL;
+    }
+    if (g_bridge.srv) {
+        mk1_server_stop(g_bridge.srv);
+        g_bridge.srv = NULL;
     }
     midi_bridge_stop(&g_bridge);
 

@@ -48,13 +48,12 @@ for the LED IPC→EP1 payload translation.
 
 ### EP4 pad input format (confirmed from live hardware testing 2026-04-06)
 - 64-byte reports at ~700 Hz; no report-ID prefix byte
-- Layout: `[pad0_lo, pad0_hi, pad1_lo, pad1_hi, ..., pad15_lo, pad15_hi, <32-byte duplicate channel B>]`
-- Channel A = bytes 0–31: 16 × LE uint16 pressure values, one per pad
-- Channel B = bytes 32–63: second ADC reading of same 16 pads (values track channel A; use A only)
-- **Pad order is sequential**: pair 0 = pad 1 (idx 0), pair 15 = pad 16 (idx 15). No remap needed.
+- 32 × LE uint16 words, each `[pad index : 4 bits | pressure : 12 bits]`
+- Words 0–15 cover all 16 pads once; words 16–31 are a second reading (unused)
+- **Decode by the pad index in the word**, not by position (index 0 = pad 1). Resting reports
+  (`0x0000, 0x1000, ... 0xf000`) are normal reports and must be processed: they release pads.
 - Pad numbering: pad 1 = bottom-left, pad 16 = top-right (standard Maschine grid order, bottom-to-top)
-- Baseline calibration: first report received contains resting ADC values per pad; subtract baseline
-  before using as pressure. Resting values observed: pair 0 = 0x0000, pairs 1–15 = increments of 0x1000.
+- Baseline: lowest pressure value seen per pad since the device was opened (normally 0)
 - Pressure range after baseline subtraction: 0–4095 (12-bit), normalize to 0.0–1.0 for IPC
 
 ### LED output (EP1 / selector 6)
@@ -303,6 +302,10 @@ Do NOT add `0x30` before the address window in `forward_display`. The real NIHA 
 
 ## Do not
 
+- Do not write to USB from a read thread (`on_button`, `on_pad`). The device acks EP1 commands on
+  EP1-in; if the EP1 reader is itself blocked in a write, everything deadlocks. Dispatch to main.
+- Do not send input events to Maschine synchronously: its port only queues a couple of messages.
+  `mk1_server_send_event` queues them for the sender thread.
 - `0xaf` (display ON) IS required in display init — without it output stays disabled. Send it at the end of the 18-command init sequence.
 - Do not send `0x30` before address window in `forward_display` — display stays in extension mode between frames; adding `0x30` interferes (tested; reverted)
 - Do not assume SSD1327 register layout — this is ST7529

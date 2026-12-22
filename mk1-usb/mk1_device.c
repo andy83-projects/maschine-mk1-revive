@@ -104,7 +104,7 @@ struct mk1_device {
     uint16_t                 pad_baseline[MK1_PAD_COUNT];
 
     pthread_mutex_t          reply_lock;
-    pthread_mutex_t          io_lock;
+    pthread_mutex_t          io_locks[16];   // per endpoint: LED writes must not wait behind display data
     bool                     have_device_spec_reply;
     bool                     have_user_data_reply;
     bool                     saw_device_info_reply;
@@ -2090,13 +2090,13 @@ mk1_device_t *mk1_device_open(void)
             g_encoder_sensitivity = (float)pct / 10.0f;
     }
     pthread_mutex_init(&dev->reply_lock, NULL);
-    pthread_mutex_init(&dev->io_lock, NULL);
+    for (size_t i = 0; i < 16; i++) pthread_mutex_init(&dev->io_locks[i], NULL);
 
     dev->service = find_matching_usb_service(dev->serial, sizeof(dev->serial));
     if (dev->service == IO_OBJECT_NULL) {
         fprintf(stderr, "[mk1-usb] MK1 not present in USB registry (VID=0x%04x PID=0x%04x)\n",
                 MK1_VENDOR_ID, MK1_PRODUCT_ID);
-        pthread_mutex_destroy(&dev->io_lock);
+        for (size_t i = 0; i < 16; i++) pthread_mutex_destroy(&dev->io_locks[i]);
         pthread_mutex_destroy(&dev->reply_lock);
         free(dev);
         return NULL;
@@ -2150,7 +2150,7 @@ void mk1_device_close(mk1_device_t *dev)
         dev->service = IO_OBJECT_NULL;
     }
 
-    pthread_mutex_destroy(&dev->io_lock);
+    for (size_t i = 0; i < 16; i++) pthread_mutex_destroy(&dev->io_locks[i]);
     pthread_mutex_destroy(&dev->reply_lock);
     free(dev);
     fprintf(stderr, "[mk1-usb] device closed\n");
@@ -2226,9 +2226,9 @@ bool mk1_device_write_endpoint(mk1_device_t *dev,
     }
 
     start_ns = mk1_now_ns();
-    pthread_mutex_lock(&dev->io_lock);
+    pthread_mutex_lock(&dev->io_locks[endpoint_number & 0x0f]);
     kr = (*dev->interface)->WritePipe(dev->interface, pipe_ref, (void *)data, (UInt32)len);
-    pthread_mutex_unlock(&dev->io_lock);
+    pthread_mutex_unlock(&dev->io_locks[endpoint_number & 0x0f]);
     end_ns = mk1_now_ns();
     if (kr != kIOReturnSuccess) {
         mk1_timing_log("usb-out endpoint=0x%02x pipe=%u len=%zu ok=0 dur_us=%llu err=0x%08x",

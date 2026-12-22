@@ -40,6 +40,17 @@
 #define kIOReturnNoMemory        0xe00002bd
 #endif
 
+#define MK1_KNOB_COUNT 11
+
+// Per-encoder noise filter. Worn encoders swing back and forth at rest by far
+// more than a fixed threshold can hide, so a reversal must exceed a learned band.
+typedef struct {
+    int      last_direction;     // sign of the last emitted movement
+    int      band;               // movement needed to reverse direction
+    int      held_max;           // largest reversal held back since last review
+    uint32_t last_reversal;      // report number of the last emitted reversal
+} mk1_knob_filter_t;
+
 typedef struct {
     struct mk1_device *device;
     UInt8              pipe_ref;
@@ -80,20 +91,20 @@ struct mk1_device {
     bool                     scan_baseline_set;
     size_t                   scan_baseline_len;
     uint8_t                  scan_baseline[64];
-    bool                     ep1_short_report_valid;
     uint8_t                  ep1_short_report[8];
-    bool                     ep1_33_autowrite_pressed;
-    bool                     ep1_33_sampling_pressed;
     bool                     ep1_len33_prev_valid;
     uint8_t                  ep1_len33_prev[33];
+    uint8_t                  ep1_knob_ref[33];   // encoder bytes as of the last consumed movement
+    uint32_t                 ep1_len33_count;
+    mk1_knob_filter_t        knob_filter[MK1_KNOB_COUNT];
 
-    // Pad calibration: first EP4 report is captured as baseline.
-    // Pressure is reported as delta above baseline, clamped to 0-4095.
+    // Pad calibration: lowest 12-bit value seen per pad, starting from the first
+    // EP4 report. Pressure is reported as delta above this resting level.
     bool                     pad_baseline_set;
     uint16_t                 pad_baseline[MK1_PAD_COUNT];
 
     pthread_mutex_t          reply_lock;
-    pthread_mutex_t          io_lock;
+    pthread_mutex_t          io_locks[16];   // per endpoint: LED writes must not wait behind display data
     bool                     have_device_spec_reply;
     bool                     have_user_data_reply;
     bool                     saw_device_info_reply;
@@ -643,43 +654,12 @@ static uint16_t read_le16(const uint8_t *data)
     return (uint16_t)data[0] | ((uint16_t)data[1] << 8);
 }
 
-static bool mk1_is_scanned_button_report(const uint8_t *data, size_t len)
-{
-    if (!data || len != 64) {
-        return false;
-    }
-
-    for (size_t i = 0; i < 16; i++) {
-        uint16_t current   = read_le16(data + (i * 2));
-        uint16_t expected  = (uint16_t)((read_le16(data) + (uint16_t)(i * 0x1000)) & 0xf000);
-        uint16_t duplicate = read_le16(data + 32 + (i * 2));
-
-        // Top nibble must follow the ring pattern.
-        if ((current & 0xf000) != expected) {
-            return false;
-        }
-        // Both channels must carry the same lower-12-bit content.
-        // Scan table reports (including button-state-encoded ones) duplicate the
-        // same value verbatim; independent ADC pressure channels will differ.
-        if ((current & 0x0fff) != (duplicate & 0x0fff)) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
 static uint8_t mk1_scan_phase(const uint8_t *data, size_t len)
 {
     if (!data || len < 2) {
         return 0;
     }
     return (uint8_t)((read_le16(data) >> 12) & 0x0f);
-}
-
-static uint16_t mk1_normalize_pad_word(uint16_t raw, uint8_t phase)
-{
-    return (uint16_t)(raw - ((uint16_t)(phase & 0x0f) << 12));
 }
 
 static void mk1_normalize_scan_report(const uint8_t *input, size_t len, uint8_t *output)
@@ -1044,19 +1024,16 @@ static int8_t mk1_wrapped_u8_delta(uint8_t previous, uint8_t current)
     return (int8_t)delta;
 }
 
-// Quadrature direction decoder — identical logic to cabl's MaschineMK1::processEncoders().
-// The two encoder bytes form a quadrature (90°-phase) signal pair. Direction cannot be
-// determined from the sign of either byte's delta alone; it depends on which quadrant
-// (x>127, y>127) the encoder currently sits in and how both bytes changed together.
-// In Q1 (x>127) CW motion causes x to DECREASE — using dp>0 as "CW" is wrong there.
-static bool mk1_encoder_value_increased(uint8_t x, uint8_t y, uint8_t prev_x, uint8_t prev_y)
+// Quadrature direction decoder. The two encoder bytes are 90°-shifted signals, so
+// the direction each byte moves for a clockwise turn depends on the quadrant:
+//   x rises while y is low  and falls while y is high
+//   y rises while x is high and falls while x is low
+// (same quadrants as cabl's MaschineMK1::processEncoders()). Summing both signed
+// movements also resolves the cases where only one byte changed.
+// Returns >0 clockwise, <0 counter-clockwise, 0 undecided.
+static int mk1_encoder_direction(uint8_t x, uint8_t y, int dx, int dy)
 {
-    if (x > 127) {
-        return (y > 127) ? (x < prev_x && y >= prev_y)
-                         : (x >= prev_x && y >= prev_y);
-    }
-    return (y > 127) ? (x < prev_x && y < prev_y)
-                     : (x >= prev_x && y < prev_y);
+    return (y > 127 ? -dx : dx) + (x > 127 ? dy : -dy);
 }
 
 static void mk1_emit_knob_event(mk1_device_t *dev,
@@ -1158,11 +1135,9 @@ static void mk1_process_ep1_short_buttons(mk1_device_t *dev, const uint8_t *new_
         return;
     }
 
-    if (!dev->ep1_short_report_valid) {
-        dev->ep1_short_report_valid = true;
-        memcpy(dev->ep1_short_report, new_report, sizeof(dev->ep1_short_report));
-        return;
-    }
+    // The device reports button state once after AUTO_MSG (consumed during init)
+    // and then only on change, so the first report seen here is already a real
+    // press. ep1_short_report starts out zeroed, i.e. "nothing pressed".
 
     for (size_t i = 0; i < sizeof(button_map) / sizeof(button_map[0]); i++) {
         uint8_t byte_index = button_map[i].byte_index;
@@ -1246,16 +1221,6 @@ static void mk1_process_ep1_len33_buttons(mk1_device_t *dev, const uint8_t *data
         {  1,  2, 10, "Screen8" },   // right display, rightmost
     };
 
-    // byte[4] doubles as the secondary byte for Screen4 encoder AND the Auto Write/Sampling
-    // button discriminator. When Screen4 is turning, byte[4] legitimately walks through
-    // the same 0x6x/0x7x ranges used by those buttons, so button synthesis must be
-    // suppressed whenever the Screen4 byte pair is moving.
-    uint8_t b4_high_nibble = data[4] & 0xf0;
-    bool b4_is_button = (b4_high_nibble == 0x60 || b4_high_nibble == 0x70);
-    int8_t screen4_delta_a = mk1_wrapped_u8_delta(dev->ep1_len33_prev[3], data[3]);
-    int8_t screen4_delta_b = mk1_wrapped_u8_delta(dev->ep1_len33_prev[4], data[4]);
-    bool screen4_encoder_motion = (screen4_delta_a != 0 || screen4_delta_b != 0);
-
     // Minimum absolute delta required to treat a byte change as intentional encoder motion.
     // Single-count jitter (chosen_abs == 1) is filtered here. Tunable via MK1_ENCODER_MIN_DELTA.
     static int s_min_delta = -1;
@@ -1265,107 +1230,94 @@ static void mk1_process_ep1_len33_buttons(mk1_device_t *dev, const uint8_t *data
         if (s_min_delta < 1) s_min_delta = 1;
     }
 
-    // Pass 1: compute chosen_abs for every encoder and find the dominant (largest) delta
-    // in this report. Used for crosstalk suppression in pass 2.
-    int chosen_abs_arr[sizeof(knob_map) / sizeof(knob_map[0])];
-    int8_t delta_primary_arr[sizeof(knob_map) / sizeof(knob_map[0])];
-    int8_t delta_secondary_arr[sizeof(knob_map) / sizeof(knob_map[0])];
-    bool   value_increased_arr[sizeof(knob_map) / sizeof(knob_map[0])];
-    int max_chosen_abs = 0;
-
-    for (size_t i = 0; i < sizeof(knob_map) / sizeof(knob_map[0]); i++) {
-        uint8_t prev_a = dev->ep1_len33_prev[knob_map[i].byte_a];
-        uint8_t curr_a = data[knob_map[i].byte_a];
-        uint8_t prev_b = dev->ep1_len33_prev[knob_map[i].byte_b];
-        uint8_t curr_b = data[knob_map[i].byte_b];
-
-        chosen_abs_arr[i] = 0;
-
-        if (prev_a == 0 && prev_b == 0 && !dev->ep1_len33_prev_valid) {
-            continue;
-        }
-        if (knob_map[i].byte_b == 4 && b4_is_button && !screen4_encoder_motion) {
-            continue;
-        }
-
-        int8_t dp = mk1_wrapped_u8_delta(prev_a, curr_a);
-        int8_t ds = mk1_wrapped_u8_delta(prev_b, curr_b);
-        int abs_p = dp < 0 ? -dp : dp;
-        int abs_s = ds < 0 ? -ds : ds;
-        int ca = abs_p > abs_s ? abs_p : abs_s;
-
-        delta_primary_arr[i]   = dp;
-        delta_secondary_arr[i] = ds;
-        value_increased_arr[i] = mk1_encoder_value_increased(curr_a, curr_b, prev_a, prev_b);
-        chosen_abs_arr[i]      = ca;
-
-        if (ca > max_chosen_abs) max_chosen_abs = ca;
+    bool first_report = !dev->ep1_len33_prev_valid;
+    memcpy(dev->ep1_len33_prev, data, sizeof(dev->ep1_len33_prev));
+    dev->ep1_len33_prev_valid = true;
+    if (first_report) {
+        memcpy(dev->ep1_knob_ref, data, sizeof(dev->ep1_knob_ref));
+        return;
     }
 
-    // Pass 2: emit events, suppressing encoders with trivially small deltas or clear
-    // crosstalk from a dominant neighbour.
-    for (size_t i = 0; i < sizeof(knob_map) / sizeof(knob_map[0]); i++) {
-        int ca = chosen_abs_arr[i];
-        if (ca == 0) continue;
-        // Require minimum absolute delta to suppress single-count jitter.
-        if (ca < s_min_delta) continue;
-        // Suppress if a clearly dominant encoder moved >= 2× this one (crosstalk).
-        if (max_chosen_abs >= 2 * ca) continue;
+    enum { KNOB_COUNT = sizeof(knob_map) / sizeof(knob_map[0]) };
+    _Static_assert(KNOB_COUNT == MK1_KNOB_COUNT, "knob_filter size mismatch");
+    enum {
+        KNOB_BAND_MAX        = 48,
+        KNOB_FAST_REVERSAL   = 16,    // reports; two reversals this close are noise, not a hand
+        KNOB_REVIEW_INTERVAL = 256,   // reports between band re-evaluations
+    };
+    uint32_t now = ++dev->ep1_len33_count;
+    int direction[KNOB_COUNT];
+    bool moved[KNOB_COUNT];
+    int dx[KNOB_COUNT];
+    int dy[KNOB_COUNT];
+    int magnitude[KNOB_COUNT];
+    int max_magnitude = 0;
 
-        // Direction from quadrature state — same logic as cabl MaschineMK1::processEncoders().
-        bool increasing = value_increased_arr[i];
-        int8_t chosen_delta = (int8_t)(increasing ? ca : -ca);
-        float normalized = (float)chosen_delta / 255.0f * g_encoder_sensitivity;
+    // Pass 1: movement of every encoder since it was last consumed, whether it is
+    // real movement, and the largest one (used for crosstalk suppression).
+    for (size_t i = 0; i < KNOB_COUNT; i++) {
+        uint8_t a = knob_map[i].byte_a;
+        uint8_t b = knob_map[i].byte_b;
+        mk1_knob_filter_t *f = &dev->knob_filter[i];
+
+        dx[i] = mk1_wrapped_u8_delta(dev->ep1_knob_ref[a], data[a]);
+        dy[i] = mk1_wrapped_u8_delta(dev->ep1_knob_ref[b], data[b]);
+        magnitude[i] = abs(dx[i]) > abs(dy[i]) ? abs(dx[i]) : abs(dy[i]);
+        int d = mk1_encoder_direction(data[a], data[b], dx[i], dy[i]);
+        direction[i] = (d > 0) - (d < 0);
+
+        bool reversal = f->last_direction != 0 && direction[i] == -f->last_direction;
+        moved[i] = magnitude[i] >= s_min_delta && direction[i] != 0;
+        if (moved[i] && reversal && magnitude[i] < f->band) {
+            moved[i] = false;
+            if (magnitude[i] > f->held_max) f->held_max = magnitude[i];
+        }
+        if (now % KNOB_REVIEW_INTERVAL == 0) {
+            f->band = f->held_max > 0 ? f->held_max + 2 : 0;   // shrink to noise still present
+            f->held_max = 0;
+        }
+        if (moved[i] && magnitude[i] > max_magnitude) max_magnitude = magnitude[i];
+    }
+
+    // Pass 2: emit events.
+    for (size_t i = 0; i < KNOB_COUNT; i++) {
+        uint8_t a = knob_map[i].byte_a;
+        uint8_t b = knob_map[i].byte_b;
+        mk1_knob_filter_t *f = &dev->knob_filter[i];
+        int m = magnitude[i];
+        if (m == 0) continue;
+
+        // A clearly dominant encoder moved >= 2x this one: crosstalk, discard.
+        bool crosstalk = max_magnitude >= 2 * m && (moved[i] || m < s_min_delta);
+
+        // Not (yet) real movement: keep the reference, so that a slow turn adds up
+        // across reports instead of being discarded each time.
+        if (!crosstalk && !moved[i]) continue;
+
+        dev->ep1_knob_ref[a] = data[a];
+        dev->ep1_knob_ref[b] = data[b];
+        if (crosstalk) continue;
+
+        if (f->last_direction != 0 && direction[i] != f->last_direction) {
+            if (f->last_reversal != 0 && now - f->last_reversal <= KNOB_FAST_REVERSAL &&
+                f->band < m + 2) {
+                f->band = m + 2 < KNOB_BAND_MAX ? m + 2 : KNOB_BAND_MAX;
+            }
+            f->last_reversal = now;
+        }
+        f->last_direction = direction[i];
+
+        int delta = direction[i] * m;
+        float normalized = (float)delta / 255.0f * g_encoder_sensitivity;
 
         if (g_encoder_log_path[0]) {
             mk1_write_capped_log(g_encoder_log_path,
-                                 "[mk1-usb] knob %s delta_a=%d delta_b=%d dir=%s chosen=%d normalized=%.4f (sens=%.2f)",
-                                 knob_map[i].name,
-                                 (int)delta_primary_arr[i],
-                                 (int)delta_secondary_arr[i],
-                                 increasing ? "inc" : "dec",
-                                 (int)chosen_delta,
+                                 "[mk1-usb] knob %s delta_a=%d delta_b=%d chosen=%d normalized=%.4f (sens=%.2f)",
+                                 knob_map[i].name, dx[i], dy[i], delta,
                                  (double)normalized,
                                  (double)g_encoder_sensitivity);
         }
         mk1_emit_knob_event(dev, knob_map[i].name, knob_map[i].encoder_index, normalized);
-    }
-
-    // Always update prev before the button early-returns so Screen4 encoder has a fresh
-    // baseline even if this frame ended in an Auto Write / Sampling early-return.
-    memcpy(dev->ep1_len33_prev, data, sizeof(dev->ep1_len33_prev));
-    dev->ep1_len33_prev_valid = true;
-
-    // Observed traces: Auto Write pulses show a 0x7x high nibble, Sampling pulses appear as
-    // 0x6x, and the shared release state resides in the 0x5x range. Do not synthesize these
-    // button events while Screen4 is rotating; that path reuses the same byte values.
-    if (!screen4_encoder_motion && b4_high_nibble == 0x70) {
-        if (!dev->ep1_33_autowrite_pressed) {
-            dev->ep1_33_autowrite_pressed = true;
-            dev->ep1_33_sampling_pressed = false;
-            mk1_emit_button_event(dev, "Auto Write", 0x1c, true);
-        }
-        return;
-    }
-
-    if (!screen4_encoder_motion && b4_high_nibble == 0x60) {
-        if (!dev->ep1_33_sampling_pressed) {
-            dev->ep1_33_sampling_pressed = true;
-            dev->ep1_33_autowrite_pressed = false;
-            mk1_emit_button_event(dev, "Sampling", 0x1e, true);
-        }
-        return;
-    }
-
-    if (!screen4_encoder_motion && b4_high_nibble == 0x50) {
-        if (dev->ep1_33_autowrite_pressed) {
-            dev->ep1_33_autowrite_pressed = false;
-            mk1_emit_button_event(dev, "Auto Write", 0x1c, false);
-        }
-        if (dev->ep1_33_sampling_pressed) {
-            dev->ep1_33_sampling_pressed = false;
-            mk1_emit_button_event(dev, "Sampling", 0x1e, false);
-        }
     }
 }
 
@@ -1388,6 +1340,15 @@ static void mk1_device_process_ep1_button_packet(mk1_device_t *dev,
     if (len == 33 && data[0] == 0x02) {
         mk1_process_ep1_len33_buttons(dev, data);
         return;
+    }
+
+    // Command acks and replies (LED, MIDI, device info, ...) and incoming MIDI are
+    // expected here; the caller handles them. LED acks alone arrive constantly.
+    switch (data[0]) {
+    case 0x00: case 0x01: case 0x06: case 0x07: case 0x0b: case 0x0c: case 0x14:
+        return;
+    default:
+        break;
     }
 
     // Log unrecognized EP1 packets so we can identify encoder/knob report formats.
@@ -1633,78 +1594,46 @@ static void mk1_device_dispatch_input_report(mk1_pipe_reader_t *reader,
         return;
     }
 
-    // Some 64-byte EP4 reports are not pad pressure. The non-pad button/encoder
-    // state trace we captured is a duplicated 16-word scan table that steps by
-    // 0x1000 each slot. These ARE the resting-state pad values (pair K = K*0x1000).
-    // Use the first scan-table report to set the per-pad resting baseline so that
-    // subsequent pressure reports don't produce false hit_on events at startup.
-    if (mk1_is_scanned_button_report(data, len)) {
-        if (len == 64 && !dev->pad_baseline_set) {
-            uint8_t phase = mk1_scan_phase(data, len);
-            for (uint8_t i = 0; i < MK1_PAD_COUNT; i++) {
-                uint16_t raw = read_le16(data + (i * 2));
-                dev->pad_baseline[i] = mk1_normalize_pad_word(raw, phase);
-            }
-            dev->pad_baseline_set = true;
-            fprintf(stderr, "[mk1-usb] pad baseline set (from scan table) phase=%u:", phase);
-            for (uint8_t i = 0; i < MK1_PAD_COUNT; i++) {
-                fprintf(stderr, " p%u=0x%04x", i, dev->pad_baseline[i]);
-            }
-            fprintf(stderr, "\n");
-        }
-        log_scan_report(reader, data, len);
-        return;
-    }
-
-    // EP4 pad pressure report: 64 bytes, no report-ID prefix.
-    // pcap confirms: pad[i] raw value is at bytes[i*2 .. i*2+1] (LE uint16).
-    // Bytes[0..31] = first 16 pad channels; bytes[32..63] = second channel (ignored).
-    //
-    // The first report received is used as a per-pad baseline (resting level).
-    // Pressure is reported as delta above baseline, clamped to [0, 4095].
-    // This eliminates false-positive events from non-zero resting values.
+    // EP4 pad report: 64 bytes, no report-ID prefix, 32 LE uint16 words. Each word
+    // is [pad index : 4 | pressure : 12]. The first 16 words cover all pads once;
+    // the second 16 are another reading of the same pads and are not used.
+    // Decode by the pad index in the word rather than by position, so a report
+    // that starts at another pad is still attributed correctly. Resting reports
+    // must be passed on too: they are what releases a pad.
     if (len == 64) {
-        uint8_t phase = mk1_scan_phase(data, len);
+        uint16_t values[MK1_PAD_COUNT] = {0};
+        uint16_t seen = 0;
 
-        // Pressure reports always have phase=0: pad 0 rests at 0x0000 and max
-        // pressure is 4095 (0x0FFF), so its top nibble is always 0. Any report
-        // with phase != 0 is a scan table that the ring-pattern classifier missed
-        // (e.g., channels A and B had slightly different lower bits so the
-        // duplicate check failed). Discard it here.
-        if (phase != 0) {
-            log_scan_report(reader, data, len);
+        log_scan_report(reader, data, len);
+
+        for (uint8_t i = 0; i < MK1_PAD_COUNT; i++) {
+            uint16_t word = read_le16(data + (i * 2));
+            values[word >> 12] = word & 0x0fff;
+            seen |= (uint16_t)(1u << (word >> 12));
+        }
+        if (seen != 0xffff) {
+            if (dev->trace_reports) {
+                fprintf(stderr, "[mk1-usb] malformed pad report (pads seen=0x%04x)\n", seen);
+            }
             return;
         }
 
         if (!dev->pad_baseline_set) {
-            for (uint8_t i = 0; i < MK1_PAD_COUNT; i++) {
-                uint16_t raw = read_le16(data + (i * 2));
-                dev->pad_baseline[i] = mk1_normalize_pad_word(raw, phase);
-            }
+            memcpy(dev->pad_baseline, values, sizeof(dev->pad_baseline));
             dev->pad_baseline_set = true;
-            fprintf(stderr, "[mk1-usb] pad baseline set (from pressure report) phase=%u:", phase);
+            fprintf(stderr, "[mk1-usb] pad baseline set:");
             for (uint8_t i = 0; i < MK1_PAD_COUNT; i++) {
-                fprintf(stderr, " p%u=0x%04x", i, dev->pad_baseline[i]);
+                fprintf(stderr, " p%u=0x%03x", i, dev->pad_baseline[i]);
             }
             fprintf(stderr, "\n");
-            return;  // skip this first report; it is calibration only
         }
 
         mk1_pad_event_t pads[MK1_PAD_COUNT];
         for (uint8_t i = 0; i < MK1_PAD_COUNT; i++) {
-            uint16_t raw    = read_le16(data + (i * 2));
-            uint16_t dup    = read_le16(data + 32 + (i * 2));
-            uint16_t norm   = mk1_normalize_pad_word(raw, phase);
-            int32_t  delta  = (int32_t)norm - (int32_t)dev->pad_baseline[i];
+            // A pad held while the baseline was taken corrects itself on release.
+            if (values[i] < dev->pad_baseline[i]) dev->pad_baseline[i] = values[i];
             pads[i].index    = i;
-            pads[i].pressure = (uint16_t)(delta <= 0 ? 0 : (delta > 4095 ? 4095 : delta));
-            // Trace-gated: at ~700 Hz this fires on every report while a pad is
-            // held, which floods stderr and burns CPU during normal play.
-            if (dev->trace_reports && pads[i].pressure > 300) {
-                fprintf(stderr,
-                        "[mk1-usb] high-pressure pad=%u pressure=%u raw=0x%04x dup=0x%04x norm=0x%04x baseline=0x%04x phase=%u\n",
-                        i, pads[i].pressure, raw, dup, norm, dev->pad_baseline[i], phase);
-            }
+            pads[i].pressure = (uint16_t)(values[i] - dev->pad_baseline[i]);
         }
 
         if (dev->pad_cb) {
@@ -2161,13 +2090,13 @@ mk1_device_t *mk1_device_open(void)
             g_encoder_sensitivity = (float)pct / 10.0f;
     }
     pthread_mutex_init(&dev->reply_lock, NULL);
-    pthread_mutex_init(&dev->io_lock, NULL);
+    for (size_t i = 0; i < 16; i++) pthread_mutex_init(&dev->io_locks[i], NULL);
 
     dev->service = find_matching_usb_service(dev->serial, sizeof(dev->serial));
     if (dev->service == IO_OBJECT_NULL) {
         fprintf(stderr, "[mk1-usb] MK1 not present in USB registry (VID=0x%04x PID=0x%04x)\n",
                 MK1_VENDOR_ID, MK1_PRODUCT_ID);
-        pthread_mutex_destroy(&dev->io_lock);
+        for (size_t i = 0; i < 16; i++) pthread_mutex_destroy(&dev->io_locks[i]);
         pthread_mutex_destroy(&dev->reply_lock);
         free(dev);
         return NULL;
@@ -2221,7 +2150,7 @@ void mk1_device_close(mk1_device_t *dev)
         dev->service = IO_OBJECT_NULL;
     }
 
-    pthread_mutex_destroy(&dev->io_lock);
+    for (size_t i = 0; i < 16; i++) pthread_mutex_destroy(&dev->io_locks[i]);
     pthread_mutex_destroy(&dev->reply_lock);
     free(dev);
     fprintf(stderr, "[mk1-usb] device closed\n");
@@ -2297,9 +2226,9 @@ bool mk1_device_write_endpoint(mk1_device_t *dev,
     }
 
     start_ns = mk1_now_ns();
-    pthread_mutex_lock(&dev->io_lock);
+    pthread_mutex_lock(&dev->io_locks[endpoint_number & 0x0f]);
     kr = (*dev->interface)->WritePipe(dev->interface, pipe_ref, (void *)data, (UInt32)len);
-    pthread_mutex_unlock(&dev->io_lock);
+    pthread_mutex_unlock(&dev->io_locks[endpoint_number & 0x0f]);
     end_ns = mk1_now_ns();
     if (kr != kIOReturnSuccess) {
         mk1_timing_log("usb-out endpoint=0x%02x pipe=%u len=%zu ok=0 dur_us=%llu err=0x%08x",

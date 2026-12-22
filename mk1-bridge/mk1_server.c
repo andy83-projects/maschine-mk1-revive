@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sys/queue.h>
 
 #define fprintf  mk1_bridge_fprintf
 #define vfprintf mk1_bridge_vfprintf
@@ -184,7 +186,36 @@ static CFDataRef finish_reply(const char *label, msg_buf_t *m)
 // Server state
 // ---------------------------------------------------------------------------
 
+// One input event waiting for delivery to Maschine.
+#define INPUT_EVENT_MAX_BYTES   64
+#define INPUT_QUEUE_SOFT_LIMIT  1024   // knob/pressure updates are refused beyond this
+#define INPUT_SEND_TIMEOUT_SECS 0.1    // per attempt; the sender retries until delivered
+
+typedef struct input_event {
+    TAILQ_ENTRY(input_event) link;
+    size_t   len;
+    uint8_t  data[INPUT_EVENT_MAX_BYTES];
+} input_event_t;
+
+typedef enum { PUSH_OK, PUSH_TIMEOUT, PUSH_UNAVAILABLE } push_result_t;
+
 struct mk1_server {
+    // Guards the *_notif_remote ports, *_notif_name strings and *_connected
+    // flags: the main thread replaces them while the sender thread uses them.
+    pthread_mutex_t     port_lock;
+
+    // Input events (buttons, knobs, pads) are queued by the USB read threads and
+    // delivered in order by sender_thread, so a busy Maschine can neither stall
+    // USB reads nor cause a press/release to be dropped.
+    pthread_mutex_t     queue_lock;
+    pthread_cond_t      queue_cond;
+    TAILQ_HEAD(input_event_head, input_event) queue;
+    size_t              queue_len;
+    uint32_t            queue_session;   // bumped to abandon events of an old session
+    bool                sender_stop;
+    bool                sender_started;
+    pthread_t           sender_thread;
+
     // Bootstrap port — "NIHWMainHandler" (LOCAL, we own)
     CFMessagePortRef    bootstrap_port;
     CFRunLoopSourceRef  bootstrap_rls;
@@ -270,6 +301,7 @@ static CFDataRef bootstrap_callback(CFMessagePortRef local, SInt32 msgid,
 static CFDataRef request_callback(CFMessagePortRef local, SInt32 msgid,
                                    CFDataRef data, void *info);
 static bool push_numeric_event(mk1_server_t *srv, uint32_t msg_type, uint32_t value);
+static void input_queue_clear(mk1_server_t *srv);
 
 // ---------------------------------------------------------------------------
 // Bootstrap port callback
@@ -349,6 +381,7 @@ static CFDataRef bootstrap_callback(CFMessagePortRef local, SInt32 msgid,
             CFRelease(srv->dev_request_port);
             srv->dev_request_port = NULL;
         }
+        pthread_mutex_lock(&srv->port_lock);
         if (srv->dev_notif_remote) {
             CFRelease(srv->dev_notif_remote);
             srv->dev_notif_remote = NULL;
@@ -361,6 +394,7 @@ static CFDataRef bootstrap_callback(CFMessagePortRef local, SInt32 msgid,
                  "NIHWS%04x%04dRequest", MK1_DEVICE_ID, srv->port_seq);
         snprintf(srv->dev_notif_name, sizeof(srv->dev_notif_name),
                  "NIHWS%04x%04dNotification", MK1_DEVICE_ID, srv->port_seq);
+        pthread_mutex_unlock(&srv->port_lock);
 
         // Create LOCAL request port
         CFStringRef req_cf = CFStringCreateWithCString(NULL, srv->dev_req_name,
@@ -425,6 +459,8 @@ static CFDataRef bootstrap_callback(CFMessagePortRef local, SInt32 msgid,
             CFRelease(srv->inst_request_port);
             srv->inst_request_port = NULL;
         }
+        input_queue_clear(srv);   // anything pending belongs to the old session
+        pthread_mutex_lock(&srv->port_lock);
         if (srv->inst_notif_remote) {
             CFRelease(srv->inst_notif_remote);
             srv->inst_notif_remote = NULL;
@@ -436,6 +472,7 @@ static CFDataRef bootstrap_callback(CFMessagePortRef local, SInt32 msgid,
                  "NIHWS%04x%04dRequest", MK1_DEVICE_ID, srv->port_seq);
         snprintf(srv->inst_notif_name, sizeof(srv->inst_notif_name),
                  "NIHWS%04x%04dNotification", MK1_DEVICE_ID, srv->port_seq);
+        pthread_mutex_unlock(&srv->port_lock);
 
         CFStringRef req_cf = CFStringCreateWithCString(NULL, srv->inst_req_name,
                                                        kCFStringEncodingUTF8);
@@ -568,9 +605,11 @@ static CFDataRef request_callback(CFMessagePortRef local, SInt32 msgid,
         }
 
         if (is_instance) {
+            pthread_mutex_lock(&srv->port_lock);
             if (srv->inst_notif_remote) CFRelease(srv->inst_notif_remote);
             srv->inst_notif_remote = remote;
             srv->inst_connected = true;
+            pthread_mutex_unlock(&srv->port_lock);
             strlcpy(srv->maschine_inst_notif_name, client_notif,
                     sizeof(srv->maschine_inst_notif_name));
             if (server_verbose_io_enabled()) {
@@ -579,9 +618,11 @@ static CFDataRef request_callback(CFMessagePortRef local, SInt32 msgid,
             push_numeric_event(srv, NI_EVT_DEVSTATE_BOOL, NI_TAG_TRUE);
             // SETFOCUS is sent later, after instance name command (step 10)
         } else {
+            pthread_mutex_lock(&srv->port_lock);
             if (srv->dev_notif_remote) CFRelease(srv->dev_notif_remote);
             srv->dev_notif_remote = remote;
             srv->dev_connected = true;
+            pthread_mutex_unlock(&srv->port_lock);
             if (server_verbose_io_enabled()) {
                 fprintf(stderr, "[server] === device handshake complete ===\n");
             }
@@ -709,22 +750,32 @@ static CFDataRef request_callback(CFMessagePortRef local, SInt32 msgid,
 // Internal: push event to connected software
 // ---------------------------------------------------------------------------
 
-static bool push_to_port(mk1_server_t *srv, CFMessagePortRef *target_slot,
-                         const char *target_name, const char *target_label,
-                         CFDataRef payload)
+// Return a retained, valid remote port, reconnecting by name if needed (or if
+// `stale` is still the current port). Caller releases. NULL if unreachable.
+static CFMessagePortRef copy_remote_port(mk1_server_t *srv, CFMessagePortRef *slot,
+                                         const char *name, const char *label,
+                                         CFMessagePortRef stale)
+{
+    CFMessagePortRef port = NULL;
+
+    pthread_mutex_lock(&srv->port_lock);
+    if ((*slot && *slot != stale && CFMessagePortIsValid(*slot)) ||
+        refresh_remote_port(slot, name, label)) {
+        port = (CFMessagePortRef)CFRetain(*slot);
+    }
+    pthread_mutex_unlock(&srv->port_lock);
+    return port;
+}
+
+static push_result_t push_to_port(mk1_server_t *srv, CFMessagePortRef *slot,
+                                  const char *name, const char *label,
+                                  CFDataRef payload, CFTimeInterval timeout)
 {
     uint32_t msgid = 0;
-    const uint8_t *bytes = NULL;
-    CFIndex len = 0;
-    CFMessagePortRef target = NULL;
-    SInt32 result = kCFMessagePortIsInvalid;
+    const uint8_t *bytes = CFDataGetBytePtr(payload);
+    CFIndex len = CFDataGetLength(payload);
 
-    if (!srv || !target_slot) return false;
-    if (payload) {
-        len = CFDataGetLength(payload);
-        bytes = CFDataGetBytePtr(payload);
-    }
-    if (bytes && len >= 4) {
+    if (len >= 4) {
         memcpy(&msgid, bytes, sizeof(msgid));
         if ((msgid & 0xff000000u) != 0x03000000u && len >= 16) {
             uint32_t nested_msgid = 0;
@@ -735,64 +786,167 @@ static bool push_to_port(mk1_server_t *srv, CFMessagePortRef *target_slot,
         }
     }
 
-    target = *target_slot;
-    if ((!target || !CFMessagePortIsValid(target)) &&
-        !refresh_remote_port(target_slot, target_name, target_label)) {
-        fprintf(stderr, "[server] %s target is unavailable\n", target_label);
-        return false;
+    CFMessagePortRef stale = NULL;
+    SInt32 result = kCFMessagePortIsInvalid;
+    for (int attempt = 0; attempt < 2 && result == kCFMessagePortIsInvalid; attempt++) {
+        CFMessagePortRef target = copy_remote_port(srv, slot, name, label, stale);
+        if (!target) {
+            fprintf(stderr, "[server] %s target is unavailable\n", label);
+            return PUSH_UNAVAILABLE;
+        }
+        // Fire-and-forget: no reply requested. Sent without holding port_lock.
+        result = CFMessagePortSendRequest(target, (SInt32)msgid, payload,
+                                          timeout, 0.0, NULL, NULL);
+        stale = target;      // compared by address only, never dereferenced
+        CFRelease(target);
     }
 
-    target = *target_slot;
-    result = CFMessagePortSendRequest(target,
-                                      (SInt32)msgid,
-                                      payload,
-                                      0.025,    // send timeout — fail fast; drop if queue full
-                                      0.0,      // no recv (fire-and-forget)
-                                      NULL,
-                                      NULL);
-    if (result == kCFMessagePortIsInvalid &&
-        refresh_remote_port(target_slot, target_name, target_label)) {
-        target = *target_slot;
-        result = CFMessagePortSendRequest(target,
-                                          (SInt32)msgid,
-                                          payload,
-                                          0.025,
-                                          0.0,
-                                          NULL,
-                                          NULL);
+    if (result == kCFMessagePortSuccess) {
+        if (server_verbose_io_enabled()) {
+            fprintf(stderr, "[server] push_event ok (%s msgid=0x%08x %ld bytes)\n",
+                    label, msgid, (long)len);
+        }
+        return PUSH_OK;
     }
+    if (result == kCFMessagePortSendTimeout) return PUSH_TIMEOUT;
 
-    if (result != kCFMessagePortSuccess) {
-        fprintf(stderr,
-                "[server] push_event failed (%s msgid=0x%08x error %d)\n",
-                target_label,
-                msgid,
-                (int)result);
-        return false;
-    }
-    if (server_verbose_io_enabled()) {
-        fprintf(stderr,
-                "[server] push_event ok (%s msgid=0x%08x %ld bytes)\n",
-                target_label,
-                msgid,
-                (long)CFDataGetLength(payload));
-    }
-    return true;
+    fprintf(stderr, "[server] push_event failed (%s msgid=0x%08x error %d)\n",
+            label, msgid, (int)result);
+    return PUSH_UNAVAILABLE;
 }
 
+// Control events (DEVICE_ON/OFF, SETFOCUS, ...): sent synchronously from the main
+// thread, falling back to the device-level port.
 static bool push_event(mk1_server_t *srv, CFDataRef payload)
 {
-    if (srv->inst_notif_name[0]) {
-        if (push_to_port(srv, &srv->inst_notif_remote, srv->inst_notif_name,
-                         "instance", payload)) {
-            return true;
-        }
+    if (srv->inst_notif_name[0] &&
+        push_to_port(srv, &srv->inst_notif_remote, srv->inst_notif_name,
+                     "instance", payload, 0.025) == PUSH_OK) {
+        return true;
     }
-    if (srv->dev_notif_name[0]) {
-        return push_to_port(srv, &srv->dev_notif_remote, srv->dev_notif_name,
-                            "device", payload);
+    if (srv->dev_notif_name[0] &&
+        push_to_port(srv, &srv->dev_notif_remote, srv->dev_notif_name,
+                     "device", payload, 0.025) == PUSH_OK) {
+        return true;
+    }
+    fprintf(stderr, "[server] control event not delivered\n");
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Input event queue
+// ---------------------------------------------------------------------------
+
+static uint32_t event_word(const uint8_t *data, size_t index)
+{
+    uint32_t value;
+    memcpy(&value, data + index * 4, sizeof(value));
+    return value;
+}
+
+// Knob deltas and pad pressure may be merged with a pending update for the same
+// control. Buttons and pad hits must each be delivered.
+static bool event_is_mergeable(const uint8_t *data, size_t len)
+{
+    if (len < 24 || event_word(data, 3) != 1) return false;
+    if (event_word(data, 0) == NI_EVT_KNOB_ROTATE) return true;
+    return event_word(data, 0) == NI_EVT_PAD_DATA && len >= 28 &&
+           event_word(data, 5) == 4;   // pressure_update
+}
+
+// Merge into a pending event if possible. Never looks past a press/release or
+// hit, so e.g. Shift+knob ordering is preserved. Caller holds queue_lock.
+static bool input_queue_merge(mk1_server_t *srv, const uint8_t *data, size_t len)
+{
+    input_event_t *ev;
+    TAILQ_FOREACH_REVERSE(ev, &srv->queue, input_event_head, link) {
+        if (!event_is_mergeable(ev->data, ev->len)) return false;
+        if (ev->len != len || event_word(ev->data, 0) != event_word(data, 0) ||
+            event_word(ev->data, 4) != event_word(data, 4)) {
+            continue;
+        }
+        float pending = 0.0f;
+        memcpy(&pending, ev->data + 20, sizeof(pending));
+        memcpy(ev->data, data, len);           // newest timestamp and value
+        if (event_word(data, 0) == NI_EVT_KNOB_ROTATE) {
+            float delta;
+            memcpy(&delta, data + 20, sizeof(delta));
+            delta += pending;                  // relative: accumulate
+            memcpy(ev->data + 20, &delta, sizeof(delta));
+        }
+        return true;
     }
     return false;
+}
+
+static void input_queue_clear(mk1_server_t *srv)
+{
+    input_event_t *ev;
+    pthread_mutex_lock(&srv->queue_lock);
+    while ((ev = TAILQ_FIRST(&srv->queue)) != NULL) {
+        TAILQ_REMOVE(&srv->queue, ev, link);
+        free(ev);
+    }
+    srv->queue_len = 0;
+    srv->queue_session++;
+    pthread_mutex_unlock(&srv->queue_lock);
+}
+
+static bool sender_should_continue(mk1_server_t *srv, uint32_t session)
+{
+    pthread_mutex_lock(&srv->queue_lock);
+    bool ok = !srv->sender_stop && srv->queue_session == session;
+    pthread_mutex_unlock(&srv->queue_lock);
+    return ok;
+}
+
+static void *sender_thread_main(void *arg)
+{
+    mk1_server_t *srv = arg;
+
+    pthread_setname_np("mk1-ipc-sender");
+    for (;;) {
+        pthread_mutex_lock(&srv->queue_lock);
+        while (!srv->sender_stop && TAILQ_EMPTY(&srv->queue)) {
+            pthread_cond_wait(&srv->queue_cond, &srv->queue_lock);
+        }
+        if (srv->sender_stop) {
+            pthread_mutex_unlock(&srv->queue_lock);
+            return NULL;
+        }
+        input_event_t *ev = TAILQ_FIRST(&srv->queue);
+        TAILQ_REMOVE(&srv->queue, ev, link);
+        srv->queue_len--;
+        uint32_t session = srv->queue_session;
+        pthread_mutex_unlock(&srv->queue_lock);
+
+        char name[sizeof(srv->inst_notif_name)];
+        pthread_mutex_lock(&srv->port_lock);
+        strlcpy(name, srv->inst_notif_name, sizeof(name));
+        pthread_mutex_unlock(&srv->port_lock);
+
+        CFDataRef payload = CFDataCreate(NULL, ev->data, (CFIndex)ev->len);
+        push_result_t result = PUSH_TIMEOUT;
+        unsigned retries = 0;
+        while (sender_should_continue(srv, session)) {
+            result = push_to_port(srv, &srv->inst_notif_remote, name,
+                                  "instance", payload, INPUT_SEND_TIMEOUT_SECS);
+            if (result != PUSH_TIMEOUT) break;
+            retries++;
+        }
+        CFRelease(payload);
+
+        if (retries > 0) {
+            fprintf(stderr, "[server] input event 0x%08x %s after %u retries\n",
+                    event_word(ev->data, 0),
+                    result == PUSH_OK ? "delivered" : "abandoned", retries);
+        }
+        free(ev);
+        // Port gone (Maschine quit): don't replay old input into a later session.
+        if (result == PUSH_UNAVAILABLE && sender_should_continue(srv, session)) {
+            input_queue_clear(srv);
+        }
+    }
 }
 
 static bool push_numeric_event(mk1_server_t *srv, uint32_t msg_type, uint32_t value)
@@ -834,6 +988,10 @@ mk1_server_t *mk1_server_start(mk1_server_connect_cb_t connect_cb,
     srv->connect_cb  = connect_cb;
     srv->cmd_cb      = cmd_cb;
     srv->cb_context  = context;
+    pthread_mutex_init(&srv->port_lock, NULL);
+    pthread_mutex_init(&srv->queue_lock, NULL);
+    pthread_cond_init(&srv->queue_cond, NULL);
+    TAILQ_INIT(&srv->queue);
 
     // Register "NIHWMainHandler" bootstrap port (LOCAL)
     CFStringRef name = CFStringCreateWithCString(NULL, NIHA_BOOTSTRAP_PORT,
@@ -856,6 +1014,13 @@ mk1_server_t *mk1_server_start(mk1_server_connect_cb_t connect_cb,
         return NULL;
     }
 
+    if (pthread_create(&srv->sender_thread, NULL, sender_thread_main, srv) != 0) {
+        fprintf(stderr, "[server] FAILED to start input sender thread\n");
+        mk1_server_stop(srv);
+        return NULL;
+    }
+    srv->sender_started = true;
+
     // Schedule on main run loop
     srv->bootstrap_rls = CFMessagePortCreateRunLoopSource(NULL,
                                                            srv->bootstrap_port, 0);
@@ -875,6 +1040,15 @@ mk1_server_t *mk1_server_start(mk1_server_connect_cb_t connect_cb,
 void mk1_server_stop(mk1_server_t *srv)
 {
     if (!srv) return;
+
+    if (srv->sender_started) {
+        pthread_mutex_lock(&srv->queue_lock);
+        srv->sender_stop = true;
+        pthread_cond_signal(&srv->queue_cond);
+        pthread_mutex_unlock(&srv->queue_lock);
+        pthread_join(srv->sender_thread, NULL);
+    }
+    input_queue_clear(srv);
 
     if (srv->inst_request_rls) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), srv->inst_request_rls,
@@ -907,6 +1081,9 @@ void mk1_server_stop(mk1_server_t *srv)
         CFMessagePortInvalidate(srv->bootstrap_port);
         CFRelease(srv->bootstrap_port);
     }
+    pthread_cond_destroy(&srv->queue_cond);
+    pthread_mutex_destroy(&srv->queue_lock);
+    pthread_mutex_destroy(&srv->port_lock);
     free(srv);
     fprintf(stderr, "[server] stopped\n");
 }
@@ -970,16 +1147,34 @@ bool mk1_server_send_device_off(mk1_server_t *srv)
 }
 
 // ---------------------------------------------------------------------------
-// Public: push raw event
+// Public: queue an input event for in-order delivery (never blocks on Maschine)
 // ---------------------------------------------------------------------------
 
 bool mk1_server_send_event(mk1_server_t *srv,
                             const uint8_t *data, size_t len)
 {
-    if (!srv || !data || len == 0) return false;
-    CFDataRef payload = CFDataCreate(NULL, data, (CFIndex)len);
-    bool ok = push_event(srv, payload);
-    CFRelease(payload);
+    if (!srv || !data || len < 4 || len > INPUT_EVENT_MAX_BYTES) return false;
+
+    bool mergeable = event_is_mergeable(data, len);
+    bool ok = true;
+
+    pthread_mutex_lock(&srv->queue_lock);
+    if (!mergeable || !input_queue_merge(srv, data, len)) {
+        input_event_t *ev = NULL;
+        if (!mergeable || srv->queue_len < INPUT_QUEUE_SOFT_LIMIT) {
+            ev = malloc(sizeof(*ev));
+        }
+        if (ev) {
+            ev->len = len;
+            memcpy(ev->data, data, len);
+            TAILQ_INSERT_TAIL(&srv->queue, ev, link);
+            srv->queue_len++;
+            pthread_cond_signal(&srv->queue_cond);
+        } else {
+            ok = false;
+        }
+    }
+    pthread_mutex_unlock(&srv->queue_lock);
     return ok;
 }
 
@@ -994,7 +1189,12 @@ bool mk1_server_is_connected(const mk1_server_t *srv)
 
 bool mk1_server_is_input_ready(const mk1_server_t *srv)
 {
-    return srv && srv->inst_connected;
+    if (!srv) return false;
+    mk1_server_t *s = (mk1_server_t *)srv;   // only the lock is modified
+    pthread_mutex_lock(&s->port_lock);
+    bool ready = s->inst_connected;
+    pthread_mutex_unlock(&s->port_lock);
+    return ready;
 }
 
 // ---------------------------------------------------------------------------

@@ -75,6 +75,8 @@ Use the **Settings…** panel in the MK1 Revive menu bar app, or set environment
 |---------|---------|-------------|
 | `MK1_VERBOSE_IO` | off | Log every USB bulk transfer |
 | `MK1_TIMING_TRACE` | off | Log IPC and USB timing measurements |
+| `MK1_LED_TRACE` | off | Log how every LED slot is mapped |
+| `MK1_ENCODER_TRACE` | off | Log raw encoder bytes |
 
 ## Build
 
@@ -120,6 +122,18 @@ The MK1 originally required `NIUSBMaschineController.kext` — a kernel extensio
 - **[hansfbaier/open-maschine](https://github.com/hansfbaier/open-maschine)** — MK2 proof-of-concept using hidapi.
 
 ## Changelog
+
+### v0.3.7 — 2026-12-22
+- Fix lost rapid button presses: input events are queued and retried instead of dropped when Maschine is busy
+- Fix a freeze of all buttons, knobs, LEDs and displays after pressing Auto Write
+- Fix the first button press after connecting being ignored
+- Fix stuck pads, and pad reports being discarded or attributed to the wrong pad
+- Fix knobs: slow turns register, direction is reliable, and worn encoders no longer drift
+- Fix phantom Auto Write / Sampling presses when turning screen knob 4
+- Fix stale areas on the displays when several regions update at once
+- Fix group LEDs lighting up along with pad LEDs
+- Prevent possible crashes when unplugging during a display update and when a log file wraps
+- Fewer USB writes and less work on the main thread; detailed LED/encoder logs are opt-in
 
 ### v0.3.3 — 2026-04-24
 - Fix invisible tractor beam in idle animation — grey pixel values render as black on this display; replaced with white alternating scanlines

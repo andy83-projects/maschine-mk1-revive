@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <limits.h>
+#include <libproc.h>
 #include <time.h>
 #include <math.h>
 #include <pthread.h>
@@ -40,6 +41,8 @@ extern char **environ;
 //   buttons.log — pad/button events from USB
 // ---------------------------------------------------------------------------
 
+static bool env_truthy(const char *name);
+
 typedef struct {
     FILE *fp;
     char path[PATH_MAX];
@@ -62,13 +65,19 @@ static bool g_timing_trace = false;
 static pid_t g_spawned_maschine_pid = -1;
 static bool g_aux_mode_started = false;
 
+// Log files are written from the main, USB read, display and MIDI threads; the
+// 10 MiB wrap closes and reopens the FILE, so every access needs the lock.
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void close_log_file(log_file_t *log)
 {
     if (!log) return;
+    pthread_mutex_lock(&g_log_lock);
     if (log->fp) {
         fclose(log->fp);
         log->fp = NULL;
     }
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 static void ensure_log_capacity(log_file_t *log, size_t incoming_bytes)
@@ -127,12 +136,14 @@ static void vlog_write(log_file_t *log, bool to_stderr, const char *fmt, va_list
     va_end(render_args);
 
     if (log && log->path[0]) {
+        pthread_mutex_lock(&g_log_lock);
         ensure_log_capacity(log, (size_t)needed + 1);
         if (log->fp) {
             fwrite(line, 1, (size_t)needed, log->fp);
             fputc('\n', log->fp);
             fflush(log->fp);
         }
+        pthread_mutex_unlock(&g_log_lock);
     }
 
     (void)to_stderr;
@@ -221,7 +232,11 @@ static void open_logs(void)
     log_write(&g_log_encoder, false, "--- mk1-bridge started ---");
     log_write(&g_log_timing, false, "--- mk1-bridge started ---");
 
-    mk1_device_set_encoder_log_path(g_log_encoder.path);
+    // Raw encoder dumps reopen the file for every report on the button-reading
+    // thread, so they are opt-in. The "idx= delta=" lines are always logged.
+    if (env_truthy("MK1_ENCODER_TRACE")) {
+        mk1_device_set_encoder_log_path(g_log_encoder.path);
+    }
     mk1_device_set_timing_log_path(g_log_timing.path);
 }
 
@@ -251,17 +266,17 @@ typedef struct {
 } bridge_t;
 
 static bridge_t g_bridge;
+// Keeps br->usb alive for threads other than main: they hold it for reading while
+// using the device; bridge_close_usb() takes it for writing before closing.
+static pthread_rwlock_t g_usb_lifetime_lock = PTHREAD_RWLOCK_INITIALIZER;
 static volatile int g_running = 1;
-static uint16_t g_led_pad_pressure[16]   = {0};  // live pad state used for synthetic rubber LEDs
-// g_led_state_lock guards g_led_autowrite_pressed and g_last_led_logical[_len],
-// which are touched from the IPC server thread (forward_led), the USB read
-// thread (on_button -> refresh_led_from_cache), and the main queue
-// (show_disconnected_led_state). It also serializes emit_led_state so the
-// EP1 packet A/B pair from one caller cannot interleave with another's.
-static pthread_mutex_t g_led_state_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool g_led_autowrite_pressed = false;
+// Last LED state received from Maschine, and the last EP1 packets sent for it.
+// Main thread only.
 static uint8_t g_last_led_logical[128] = {0};
 static size_t g_last_led_logical_len = 0;
+static uint8_t g_sent_led_packets[2][33] = {{0}};
+static bool g_sent_led_valid[2] = {false, false};
+static bool g_led_trace = false;   // MK1_LED_TRACE: per-slot mapping details in led.log
 static bool g_guided_mode_only = false;
 static int g_open_retry_budget = 0;
 static bool g_midi_warned_no_usb = false;
@@ -271,9 +286,9 @@ static void maybe_start_guided_mode(bridge_t *br);
 static void schedule_device_open_retry(bridge_t *br);
 static bool guided_verify_with_maschine(void);
 static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full_len);
-static void refresh_led_from_cache(bridge_t *br);
 static bool midi_bridge_start(bridge_t *br);
 static void midi_bridge_stop(bridge_t *br);
+static void bridge_close_usb(bridge_t *br);
 
 static void midi_read_proc(const MIDIPacketList *packet_list,
                            void *read_proc_ref_con,
@@ -285,7 +300,9 @@ static void midi_read_proc(const MIDIPacketList *packet_list,
 
     if (!br || !packet_list) return;
 
+    pthread_rwlock_rdlock(&g_usb_lifetime_lock);
     if (!br->usb) {
+        pthread_rwlock_unlock(&g_usb_lifetime_lock);
         if (!g_midi_warned_no_usb) {
             BLOG("CoreMIDI received data while MK1 USB device is unavailable");
             g_midi_warned_no_usb = true;
@@ -303,6 +320,7 @@ static void midi_read_proc(const MIDIPacketList *packet_list,
         }
         packet = MIDIPacketNext(packet);
     }
+    pthread_rwlock_unlock(&g_usb_lifetime_lock);
 }
 
 static bool midi_bridge_start(bridge_t *br)
@@ -376,6 +394,25 @@ static void midi_bridge_stop(bridge_t *br)
 
 static int g_reconnect_poll_count = 0;
 
+// PID of the running standalone Maschine 2 app, or 0.
+static pid_t find_maschine_pid(void)
+{
+    int capacity = proc_listallpids(NULL, 0) + 64;
+    pid_t *pids = capacity > 0 ? calloc((size_t)capacity, sizeof(pid_t)) : NULL;
+    pid_t found = 0;
+
+    if (!pids) return 0;
+    int count = proc_listallpids(pids, capacity * (int)sizeof(pid_t));
+    for (int i = 0; i < count && !found; i++) {
+        char name[2 * MAXCOMLEN + 1] = {0};
+        if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "Maschine 2") == 0) {
+            found = pids[i];
+        }
+    }
+    free(pids);
+    return found;
+}
+
 static void save_session_state(const char *notif_name)
 {
     FILE *f = fopen(SESSION_FILE, "w");
@@ -430,11 +467,7 @@ static void try_maschine_reconnect(void)
     if (!load_session_state(notif_name, sizeof(notif_name))) return;
 
     // Check if Maschine is running ("Maschine 2" on current NI installs).
-    FILE *pg = popen("pgrep -x 'Maschine 2' 2>/dev/null", "r");
-    if (!pg) return;
-    char pid_line[32] = {0};
-    bool running = (fgets(pid_line, sizeof(pid_line), pg) != NULL && pid_line[0] != '\0');
-    pclose(pg);
+    bool running = find_maschine_pid() != 0;
 
     if (!running) {
         BLOG("reconnect: Maschine not running — stale session file removed");
@@ -482,37 +515,42 @@ static void try_maschine_reconnect(void)
 // ---------------------------------------------------------------------------
 // Maschine process exit watcher
 //
-// Polls every 2 s with pgrep. When Maschine exits, shows the status screen.
-// Starts after the first successful Maschine connection so we don't run
-// pgrep unnecessarily before Maschine has ever been opened.
+// Shows the status screen when Maschine exits. The kernel notifies us; started
+// (and re-started for each new Maschine process) when Maschine connects.
 // ---------------------------------------------------------------------------
 
-static bool g_maschine_process_running = false;
-static bool g_maschine_exit_watcher_started = false;
+static dispatch_source_t g_maschine_exit_source = NULL;
 static void show_status_screen(bridge_t *br);  // forward declaration
 static void show_disconnected_led_state(bridge_t *br);  // forward declaration
 
-static void poll_maschine_process(void)
+static void on_maschine_exit(void)
 {
-    if (!g_running) return;
+    if (!g_maschine_exit_source) return;
+    dispatch_source_cancel(g_maschine_exit_source);
+    g_maschine_exit_source = NULL;
 
-    FILE *pg = popen("pgrep -x 'Maschine 2' 2>/dev/null", "r");
-    bool running = false;
-    if (pg) {
-        char buf[32] = {0};
-        running = (fgets(buf, sizeof(buf), pg) != NULL && buf[0] != '\0');
-        pclose(pg);
+    if (!g_running || !g_bridge.usb) return;
+    BLOG("Maschine exited — showing status screen");
+    show_disconnected_led_state(&g_bridge);
+    show_status_screen(&g_bridge);
+}
+
+static void watch_maschine_exit(void)
+{
+    if (g_maschine_exit_source) return;
+
+    pid_t pid = find_maschine_pid();
+    if (pid == 0) {
+        BLOG("Maschine 2 process not found — exit will not be detected");
+        return;
     }
-
-    if (g_maschine_process_running && !running && g_bridge.usb) {
-        BLOG("Maschine exited — showing status screen");
-        show_disconnected_led_state(&g_bridge);
-        show_status_screen(&g_bridge);
-    }
-    g_maschine_process_running = running;
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-                   dispatch_get_main_queue(), ^{ poll_maschine_process(); });
+    g_maschine_exit_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid,
+                                                    DISPATCH_PROC_EXIT,
+                                                    dispatch_get_main_queue());
+    if (!g_maschine_exit_source) return;
+    dispatch_source_set_event_handler(g_maschine_exit_source, ^{ on_maschine_exit(); });
+    dispatch_resume(g_maschine_exit_source);
+    BLOG("watching Maschine pid=%d for exit", (int)pid);
 }
 
 // ---------------------------------------------------------------------------
@@ -570,7 +608,6 @@ static uint16_t g_display_byte_x_end[DISPLAY_COUNT] = {0};
 static bool g_display_have_region[DISPLAY_COUNT] = {0};
 static dispatch_source_t g_display_flush_timer = NULL;
 static dispatch_source_t g_cat_anim_timer      = NULL;
-static int               g_cat_anim_frame      = 0;
 static dispatch_queue_t g_display_flush_queue = NULL;
 static bool g_display_flush_active = false;
 static pthread_mutex_t g_display_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1104,6 +1141,7 @@ static void flush_display_updates(bridge_t *br)
             size_t partial_payload = 0;
 
             if ((job->dirty_mask & (1u << disp_idx)) == 0) continue;
+            pthread_rwlock_rdlock(&g_usb_lifetime_lock);
             if (job->batch_start_ns[disp_idx] != 0) {
                 TLOG("display-batch-flush disp=%u batch_us=%llu",
                      disp_idx,
@@ -1124,12 +1162,14 @@ static void flush_display_updates(bridge_t *br)
                                                job->byte_x_start[disp_idx],
                                                job->byte_x_end[disp_idx],
                                                NULL)) {
+                    pthread_rwlock_unlock(&g_usb_lifetime_lock);
                     continue;
                 }
                 TLOG("usb-display-partial-skip disp=%u payload=%zu limit=%zu",
                      disp_idx, partial_payload, g_display_partial_max_payload);
             }
             send_full_display_frame(job->br, disp_idx, job->frames[disp_idx]);
+            pthread_rwlock_unlock(&g_usb_lifetime_lock);
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1148,11 +1188,6 @@ static void flush_display_updates(bridge_t *br)
 static void start_display_flush_timer(bridge_t *br)
 {
     if (g_display_flush_timer) return;
-    if (!g_display_flush_queue) {
-        g_display_flush_queue = dispatch_queue_create("com.dragco.mk1.display-flush",
-                                                      DISPATCH_QUEUE_SERIAL);
-    }
-
     g_display_flush_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                    dispatch_get_main_queue());
     if (!g_display_flush_timer) return;
@@ -1179,46 +1214,56 @@ static void stop_cat_animation(void)
     }
 }
 
+// Send a rendered frame from the display queue. Returns false if the device is gone.
+static bool send_fb_locked(bridge_t *br, uint8_t usb_base, const uint8_t *fb)
+{
+    pthread_rwlock_rdlock(&g_usb_lifetime_lock);
+    bool ok = br->usb != NULL;
+    if (ok) send_fb_to_display(br, usb_base, fb);
+    pthread_rwlock_unlock(&g_usb_lifetime_lock);
+    return ok;
+}
+
+// The animation runs on the display queue, not the main queue, so that its USB
+// writes don't delay replies to Maschine. Frames queued before Maschine's first
+// update are also sent before it.
 static void start_cat_animation(bridge_t *br)
 {
     stop_cat_animation();
-    g_cat_anim_frame = 0;
 
-    g_cat_anim_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                              dispatch_get_main_queue());
-    if (!g_cat_anim_timer) return;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     g_display_flush_queue);
+    if (!timer) return;
 
     BLOG("cat anim: starting");
-    dispatch_source_set_timer(g_cat_anim_timer,
+    dispatch_source_set_timer(timer,
                               dispatch_time(DISPATCH_TIME_NOW, 67 * NSEC_PER_MSEC),
                               67 * NSEC_PER_MSEC,
                               1  * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(g_cat_anim_timer, ^{
-        if (!g_running || !br->usb) {
-            BLOG("cat anim: tick skipped (running=%d usb=%p)", g_running, (void *)br->usb);
-            return;
-        }
-        int frame = g_cat_anim_frame++;
-        if (frame % 30 == 0) BLOG("cat anim: frame %d", frame);
+    __block int frame = 0;
+    dispatch_source_set_event_handler(timer, ^{
+        if (!g_running) return;
         uint8_t left_fb[DISPLAY_FB_BYTES];
-        render_cat_status_fb(left_fb, frame);
-        send_fb_to_display(br, 0x00, left_fb);
+        render_cat_status_fb(left_fb, frame++);
+        send_fb_locked(br, 0x00, left_fb);
     });
-    dispatch_resume(g_cat_anim_timer);
+    g_cat_anim_timer = timer;
+    dispatch_resume(timer);
 }
 
 // Render and send the disconnected status screens.
 static void show_status_screen(bridge_t *br)
 {
     if (!br->usb) return;
-    uint8_t left_fb[DISPLAY_FB_BYTES];
-    uint8_t right_fb[DISPLAY_FB_BYTES];
+    dispatch_async(g_display_flush_queue, ^{
+        uint8_t left_fb[DISPLAY_FB_BYTES];
+        uint8_t right_fb[DISPLAY_FB_BYTES];
 
-    render_cat_status_fb(left_fb, 0);
-    render_status_fb(right_fb, "Open Maschine", "Software", true);
-
-    send_fb_to_display(br, 0x00, left_fb);
-    send_fb_to_display(br, 0x02, right_fb);
+        render_cat_status_fb(left_fb, 0);
+        render_status_fb(right_fb, "Open Maschine", "Software", true);
+        send_fb_locked(br, 0x00, left_fb);
+        send_fb_locked(br, 0x02, right_fb);
+    });
     start_cat_animation(br);
     DLOG("status screen shown");
 }
@@ -1275,9 +1320,10 @@ static void forward_display(bridge_t *br, const uint8_t *raw_msg, size_t raw_len
 
     const uint8_t *pixels = raw_msg + IPC_DISPLAY_HDR_LEN;
 
-    // Skip all-zero (pure black) updates — Maschine sends these as view-transition clears
+    // Skip whole-screen black updates — Maschine sends these as view-transition clears
     // before new content arrives. Holding the previous frame prevents a brief dark flash.
-    bool all_black = true;
+    // Smaller black regions are real content (something was erased) and must be drawn.
+    bool all_black = bytes_per_row == DISPLAY_BYTES_PER_ROW && h >= DISPLAY_ROWS - 8;
     for (size_t i = 0; i < (size_t)pixel_len && all_black; i++) {
         if (pixels[i] != 0x00) all_black = false;
     }
@@ -1296,13 +1342,22 @@ static void forward_display(bridge_t *br, const uint8_t *raw_msg, size_t raw_len
     if (g_display_batch_start_ns[disp_idx] == 0) {
         g_display_batch_start_ns[disp_idx] = start_ns;
     }
-    // Partial mode performs best when we keep the newest region instead of
-    // unioning many small updates into a large near-full-frame box.
-    g_display_row_start[disp_idx] = y;
-    g_display_row_end[disp_idx] = (uint16_t)(y + h - 1);
-    g_display_byte_x_start[disp_idx] = (uint16_t)byte_x;
-    g_display_byte_x_end[disp_idx] = (uint16_t)(byte_x + bytes_per_row - 1);
-    g_display_have_region[disp_idx] = true;
+    // Grow the pending region to cover every update since the last flush; the flush
+    // falls back to a full frame if the result is too large for a partial write.
+    uint16_t row_end = (uint16_t)(y + h - 1);
+    uint16_t byte_x_end = (uint16_t)(byte_x + bytes_per_row - 1);
+    if (!g_display_have_region[disp_idx]) {
+        g_display_have_region[disp_idx] = true;
+        g_display_row_start[disp_idx] = y;
+        g_display_row_end[disp_idx] = row_end;
+        g_display_byte_x_start[disp_idx] = (uint16_t)byte_x;
+        g_display_byte_x_end[disp_idx] = byte_x_end;
+    } else {
+        if (y < g_display_row_start[disp_idx]) g_display_row_start[disp_idx] = y;
+        if (row_end > g_display_row_end[disp_idx]) g_display_row_end[disp_idx] = row_end;
+        if (byte_x < g_display_byte_x_start[disp_idx]) g_display_byte_x_start[disp_idx] = (uint16_t)byte_x;
+        if (byte_x_end > g_display_byte_x_end[disp_idx]) g_display_byte_x_end[disp_idx] = byte_x_end;
+    }
     g_display_dirty_mask |= (1u << disp_idx);
     pthread_mutex_unlock(&g_display_lock);
     TLOG("display-batch-queued disp=%u dirty_mask=0x%x queue_us=%llu",
@@ -1333,7 +1388,6 @@ static void forward_display(bridge_t *br, const uint8_t *raw_msg, size_t raw_len
 static void learn_on_led(const uint8_t *logical, size_t len); // defined after run_led_probe
 static void project_capture_on_led(const uint8_t *logical, size_t logical_len,
                                    const uint8_t *phys, size_t phys_len);
-static bool env_truthy(const char *name);
 static int env_int_or_default(const char *name, int fallback);
 static bool parse_size_arg(const char *arg, const char *prefix, size_t *out_value);
 static bool parse_int_arg(const char *arg, const char *prefix, int *out_value);
@@ -1457,6 +1511,28 @@ static bool suppress_project_dim_cluster_slot(uint8_t logical_idx)
     }
 }
 
+#define LTRACE(fmt, ...) do { if (g_led_trace) LLOG(fmt, ##__VA_ARGS__); } while (0)
+
+// Send one 31-LED window to the device, unless it already shows exactly this.
+static void send_led_packet(bridge_t *br, int which, uint8_t offset, const uint8_t *leds)
+{
+    uint8_t packet[33] = { 0x0c, offset };
+    memcpy(packet + 2, leds, 31);
+
+    if (g_sent_led_valid[which] &&
+        memcmp(packet, g_sent_led_packets[which], sizeof(packet)) == 0) {
+        return;
+    }
+
+    char hex[sizeof(packet) * 3 + 1];
+    for (size_t i = 0; i < sizeof(packet); i++) snprintf(hex + i*3, 4, "%02x ", packet[i]);
+    LLOG("EP1 %c offset=0x%02x (33): %s", 'A' + which, offset, hex);
+
+    g_sent_led_valid[which] = mk1_device_write_endpoint(br->usb, 0x01, packet, sizeof(packet));
+    memcpy(g_sent_led_packets[which], packet, sizeof(packet));
+    if (!g_sent_led_valid[which]) LLOG("EP1 %c write FAILED", 'A' + which);
+}
+
 static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full_len)
 {
     // Base linear remap for selector-6 LEDs.
@@ -1560,12 +1636,10 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
         return;
     }
 
-    pthread_mutex_lock(&g_led_state_lock);
-
     for (size_t i = 32; i < full_len && i < 57; i++) {
         if (led_logical[i] == 0) continue;
         if (i >= 37 && i <= 52) continue; // rubber pad range (logical[37..52] = pads 1..16)
-        LLOG("unresolved logical[%zu]=0x%02x", i, led_logical[i]);
+        LTRACE("unresolved logical[%zu]=0x%02x", i, led_logical[i]);
     }
 
     uint8_t second_block[32] = {0}; // index 1..31 maps to device slots 31..61
@@ -1593,7 +1667,7 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
         if (getenv("MK1_SUPPRESS_APPLE_PROJECT_DIM_CLUSTER") &&
             suppress_project_dim_cluster_slot(li)) {
             if (old_phys < 32) second_block[old_phys] = 0;
-            LLOG("upper-slot suppressed by MK1_SUPPRESS_APPLE_PROJECT_DIM_CLUSTER: %s logical[%u]=0x%02x cleared phys[%u]",
+            LTRACE("upper-slot suppressed by MK1_SUPPRESS_APPLE_PROJECT_DIM_CLUSTER: %s logical[%u]=0x%02x cleared phys[%u]",
                  k_apple_upper[k].name, (unsigned)li, led_logical[li], (unsigned)old_phys);
             continue;
         }
@@ -1604,7 +1678,7 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
             }
             // passthrough — linear mapping already applied; log for correlation
             const mk1_apple_phys_label_t *phys = apple_phys_label_entry(old_phys);
-            LLOG("upper-slot active: %s logical[%u]=0x%02x -> phys[%u]%s%s%s%s%s (linear)",
+            LTRACE("upper-slot active: %s logical[%u]=0x%02x -> phys[%u]%s%s%s%s%s (linear)",
                  k_apple_upper[k].name, (unsigned)li, led_logical[li], (unsigned)old_phys,
                  phys ? " " : "",
                  phys ? phys->label : "",
@@ -1614,7 +1688,7 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
         } else if (ov == 0xFE) {
             // suppress — clear the linearly-written byte, do not forward
             if (old_phys < 32) second_block[old_phys] = 0;
-            LLOG("upper-slot suppressed: %s logical[%u]=0x%02x cleared phys[%u]",
+            LTRACE("upper-slot suppressed: %s logical[%u]=0x%02x cleared phys[%u]",
                  k_apple_upper[k].name, (unsigned)li, led_logical[li], (unsigned)old_phys);
         } else {
             // redirect — clear linear byte, write value to override phys
@@ -1622,7 +1696,7 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
             const mk1_apple_phys_label_t *phys = apple_phys_label_entry(ov);
             if (old_phys < 32) second_block[old_phys] = 0;
             if (ov < 32)       second_block[ov] = led_logical[li];
-            LLOG("upper-slot redirect: %s logical[%u]=0x%02x -> phys[%u]%s%s%s%s%s (was phys[%u], %s%s%s)",
+            LTRACE("upper-slot redirect: %s logical[%u]=0x%02x -> phys[%u]%s%s%s%s%s (was phys[%u], %s%s%s)",
                  k_apple_upper[k].name, (unsigned)li, led_logical[li], (unsigned)ov,
                  phys ? " " : "",
                  phys ? phys->label : "",
@@ -1651,7 +1725,7 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
         uint8_t phys = k_extended_upper[k].phys_idx;
         if ((size_t)li >= full_len || led_logical[li] == 0) continue;
         if (phys < 32) second_block[phys] = led_logical[li];
-        LLOG("extended-slot redirect: %s logical[%u]=0x%02x -> phys[%u]",
+        LTRACE("extended-slot redirect: %s logical[%u]=0x%02x -> phys[%u]",
              k_extended_upper[k].name, (unsigned)li, led_logical[li], (unsigned)phys);
     }
 
@@ -1662,7 +1736,7 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
         if (tright_phys >= 0 && tright_phys < 32 &&
             full_len > 27 && led_logical[27] != 0) {
             second_block[tright_phys] = led_logical[27];
-            LLOG("upper-slot override: TransportRight logical[27]=0x%02x -> phys[%d]",
+            LTRACE("upper-slot override: TransportRight logical[27]=0x%02x -> phys[%d]",
                  led_logical[27], tright_phys);
         }
     }
@@ -1739,11 +1813,8 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
     // phys[3..10] via the legacy table; this pass corrects them).
     for (uint8_t li = 32; li <= 56 && (size_t)li < full_len; li++) {
         uint8_t dev_slot = (uint8_t)(li + 1);
-        if (dev_slot < 62 && led_logical[li] != 0) device_leds[dev_slot] = led_logical[li];
-    }
-
-    if (g_led_autowrite_pressed) {
-        device_leds[41] = 0x32;
+        // Zero counts too: it is what turns off the pad value left there.
+        device_leds[dev_slot] = led_logical[li];
     }
 
     // Keep the display backlight asserted during normal LED traffic, matching CABL's
@@ -1766,39 +1837,8 @@ static void emit_led_state(bridge_t *br, const uint8_t *led_logical, size_t full
     memcpy(capture_phys + 1, second_block + 1, 31);
     project_capture_on_led(led_logical, full_len, capture_phys, 33);
 
-    uint8_t packet_a[33] = {0};
-    packet_a[0] = 0x0c;
-    packet_a[1] = 0x00;
-    memcpy(packet_a + 2, device_leds, 31);
-
-    {
-        char hex[33 * 3 + 1];
-        for (size_t i = 0; i < 33; i++) snprintf(hex + i*3, 4, "%02x ", packet_a[i]);
-        hex[33 * 3] = '\0';
-        LLOG("EP1 A offset=0x00 (33): %s", hex);
-    }
-
-    if (!mk1_device_write_endpoint(br->usb, 0x01, packet_a, 33)) {
-        LLOG("EP1 A write FAILED");
-    }
-
-    uint8_t packet_b[33] = {0};
-    packet_b[0] = 0x0c;
-    packet_b[1] = 0x1e;
-    memcpy(packet_b + 2, device_leds + 31, 31);
-
-    {
-        char hex[33 * 3 + 1];
-        for (size_t i = 0; i < 33; i++) snprintf(hex + i*3, 4, "%02x ", packet_b[i]);
-        hex[33 * 3] = '\0';
-        LLOG("EP1 B offset=0x1e (33): %s", hex);
-    }
-
-    if (!mk1_device_write_endpoint(br->usb, 0x01, packet_b, 33)) {
-        LLOG("EP1 B write FAILED");
-    }
-
-    pthread_mutex_unlock(&g_led_state_lock);
+    send_led_packet(br, 0, 0x00, device_leds);
+    send_led_packet(br, 1, 0x1e, device_leds + 31);
 }
 
 static void forward_led(bridge_t *br, const uint8_t *raw_msg, size_t raw_len)
@@ -1815,16 +1855,6 @@ static void forward_led(bridge_t *br, const uint8_t *raw_msg, size_t raw_len)
     uint32_t led_len_hdr;
     memcpy(&led_len_hdr, raw_msg + 4, 4);
 
-    // Log the FULL raw IPC message to see all bytes (led_len may be > 32)
-    if (raw_len > 8) {
-        size_t full_len = raw_len - 8;
-        char hex[128 * 3 + 1];
-        size_t log_len = full_len < 128 ? full_len : 128;
-        for (size_t i = 0; i < log_len; i++) snprintf(hex + i*3, 4, "%02x ", raw_msg[8 + i]);
-        hex[log_len * 3] = '\0';
-        LLOG("full IPC payload (hdr_len=%u raw=%zu): %s", led_len_hdr, full_len, hex);
-    }
-
     const uint8_t *led_logical = raw_msg + 8;
     size_t full_len = raw_len - 8;
     static bool s_have_prev = false;
@@ -1839,13 +1869,11 @@ static void forward_led(bridge_t *br, const uint8_t *raw_msg, size_t raw_len)
     }
 
     const size_t cache_len = full_len < sizeof(g_last_led_logical) ? full_len : sizeof(g_last_led_logical);
-    pthread_mutex_lock(&g_led_state_lock);
     memcpy(g_last_led_logical, led_logical, cache_len);
     if (cache_len < sizeof(g_last_led_logical)) {
         memset(g_last_led_logical + cache_len, 0, sizeof(g_last_led_logical) - cache_len);
     }
     g_last_led_logical_len = cache_len;
-    pthread_mutex_unlock(&g_led_state_lock);
 
     if (full_len >= 32) {
         char delta[512];
@@ -1871,7 +1899,9 @@ static void forward_led(bridge_t *br, const uint8_t *raw_msg, size_t raw_len)
                 LLOG("logical delta: %s", delta);
             }
         } else {
-            LLOG("logical delta: <initial snapshot>");
+            char hex[128 * 3 + 1];
+            for (size_t i = 0; i < cache_len; i++) snprintf(hex + i*3, 4, "%02x ", led_logical[i]);
+            LLOG("initial LED payload (hdr_len=%u raw=%zu): %s", led_len_hdr, full_len, hex);
             s_have_prev = true;
         }
 
@@ -1885,24 +1915,6 @@ static void forward_led(bridge_t *br, const uint8_t *raw_msg, size_t raw_len)
     emit_led_state(br, led_logical, full_len);
 }
 
-static void refresh_led_from_cache(bridge_t *br)
-{
-    uint8_t snapshot[sizeof(g_last_led_logical)];
-    size_t snapshot_len;
-
-    if (!br || !br->usb) return;
-
-    // Copy under the lock; emit_led_state re-acquires it, so don't hold it here.
-    pthread_mutex_lock(&g_led_state_lock);
-    snapshot_len = g_last_led_logical_len;
-    memcpy(snapshot, g_last_led_logical, sizeof(snapshot));
-    pthread_mutex_unlock(&g_led_state_lock);
-
-    if (snapshot_len < 32) return;
-    LLOG("refreshing LEDs from cached logical state (len=%zu)", snapshot_len);
-    emit_led_state(br, snapshot, snapshot_len);
-}
-
 static void show_disconnected_led_state(bridge_t *br)
 {
     if (!br || !br->usb) return;
@@ -1910,7 +1922,6 @@ static void show_disconnected_led_state(bridge_t *br)
     enum { CONTROL_LOGICAL_INDEX = 47 };
     uint8_t led_logical[128] = {0};
 
-    pthread_mutex_lock(&g_led_state_lock);
     size_t logical_len = g_last_led_logical_len;
     if (logical_len <= CONTROL_LOGICAL_INDEX) logical_len = CONTROL_LOGICAL_INDEX + 1;
     if (logical_len > sizeof(led_logical)) logical_len = sizeof(led_logical);
@@ -1927,7 +1938,6 @@ static void show_disconnected_led_state(bridge_t *br)
         memset(g_last_led_logical + logical_len, 0, sizeof(g_last_led_logical) - logical_len);
     }
     g_last_led_logical_len = logical_len;
-    pthread_mutex_unlock(&g_led_state_lock);
 
     LLOG("showing disconnected LED state: Control only");
     emit_led_state(br, led_logical, logical_len);
@@ -1988,13 +1998,7 @@ static void on_connect(void *ctx)
         save_session_state(notif_name);
     }
 
-    // Start polling for Maschine process exit the first time it connects.
-    if (!g_maschine_exit_watcher_started) {
-        g_maschine_exit_watcher_started = true;
-        g_maschine_process_running = true;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-                       dispatch_get_main_queue(), ^{ poll_maschine_process(); });
-    }
+    watch_maschine_exit();
 
     if (!br->usb) {
         BLOG("WARNING: no USB device — IPC-only mode");
@@ -2075,7 +2079,7 @@ static bool send_pad_record(mk1_server_t *srv,
 
     uint64_t start_ns = timing_now_ns();
     bool ok = mk1_server_send_event(srv, buf, sizeof(buf));
-    TLOG("ipc-tx pad idx=%u ev=%u ok=%d dur_us=%llu value=%.4f hw_ts_ns=%llu",
+    TLOG("ipc-queue pad idx=%u ev=%u ok=%d dur_us=%llu value=%.4f hw_ts_ns=%llu",
          pad_index,
          event_type,
          ok ? 1 : 0,
@@ -2132,7 +2136,6 @@ static void on_pad(const mk1_pad_event_t *pads, uint8_t count, void *ctx)
             // Debounce: suppress hit_on if we just released this pad within the window.
             if (ts_ns - g_hit_off_time_ns[idx] < g_pad_debounce_ns) {
                 g_prev_pressure[idx] = pressure;
-                g_led_pad_pressure[idx] = pressure;
                 g_above_threshold[idx] = 0;
                 continue;
             }
@@ -2142,7 +2145,6 @@ static void on_pad(const mk1_pad_event_t *pads, uint8_t count, void *ctx)
             g_above_threshold[idx]++;
             if (g_above_threshold[idx] < g_pad_sustain_count) {
                 g_prev_pressure[idx] = pressure;
-                g_led_pad_pressure[idx] = pressure;
                 continue;
             }
             // pad struck — send hit_on then initial pressure_update
@@ -2182,7 +2184,6 @@ static void on_pad(const mk1_pad_event_t *pads, uint8_t count, void *ctx)
         }
 
         g_prev_pressure[idx] = pressure;
-        g_led_pad_pressure[idx] = pressure;
     }
 }
 
@@ -2204,29 +2205,21 @@ static void on_button(const mk1_button_event_t *ev, void *ctx)
         BTNLOG("button event len=%zu type=0x%08x", ev->len, msg_type);
     }
 
+    uint64_t start_ns = timing_now_ns();
+    bool ok = mk1_server_send_event(br->srv, ev->raw, ev->len);
+    TLOG("ipc-queue button type=0x%08x len=%zu ok=%d dur_us=%llu",
+         msg_type,
+         ev->len,
+         ok ? 1 : 0,
+         (unsigned long long)((timing_now_ns() - start_ns) / 1000ULL));
+
     if (msg_type == NI_EVT_BTN_DATA && ev->len >= 24) {
         uint32_t control_index = 0;
         uint32_t pressed = 0;
         memcpy(&control_index, ev->raw + 16, 4);
         memcpy(&pressed,       ev->raw + 20, 4);
         BTNLOG("button control_index=0x%x pressed=%u", control_index, pressed);
-        if (control_index == 0x1c) {
-            bool new_pressed = (pressed != 0);
-            pthread_mutex_lock(&g_led_state_lock);
-            bool changed = (g_led_autowrite_pressed != new_pressed);
-            if (changed) g_led_autowrite_pressed = new_pressed;
-            pthread_mutex_unlock(&g_led_state_lock);
-            if (changed) refresh_led_from_cache(br);
-        }
     }
-
-    uint64_t start_ns = timing_now_ns();
-    bool ok = mk1_server_send_event(br->srv, ev->raw, ev->len);
-    TLOG("ipc-tx button type=0x%08x len=%zu ok=%d dur_us=%llu",
-         msg_type,
-         ev->len,
-         ok ? 1 : 0,
-         (unsigned long long)((timing_now_ns() - start_ns) / 1000ULL));
 }
 
 static void on_midi(const mk1_midi_event_t *ev, void *ctx)
@@ -2350,20 +2343,10 @@ static int parse_slot_list(const char *text, int *slots, int max_slots)
     return count;
 }
 
-static bool maschine_process_running(void)
-{
-    FILE *pg = popen("pgrep -x 'Maschine 2' 2>/dev/null", "r");
-    if (!pg) return false;
-    char pid_line[32] = {0};
-    bool running = (fgets(pid_line, sizeof(pid_line), pg) != NULL && pid_line[0] != '\0');
-    pclose(pg);
-    return running;
-}
-
 static void maybe_launch_maschine(void)
 {
     if (!env_truthy("MK1_AUTO_OPEN_MASCHINE")) return;
-    if (maschine_process_running()) {
+    if (find_maschine_pid() != 0) {
         BLOG("Maschine already running — auto-open skipped");
         return;
     }
@@ -3298,8 +3281,12 @@ static void maybe_start_guided_mode(bridge_t *br)
 // Open, init, and start USB. Returns true on success.
 static bool device_open_and_init(bridge_t *br)
 {
-    br->usb = mk1_device_open();
-    if (!br->usb) return false;
+    mk1_device_t *usb = mk1_device_open();
+    if (!usb) return false;
+    pthread_rwlock_wrlock(&g_usb_lifetime_lock);
+    br->usb = usb;
+    pthread_rwlock_unlock(&g_usb_lifetime_lock);
+    g_sent_led_valid[0] = g_sent_led_valid[1] = false;   // init clears the LEDs
 
     if (!mk1_device_init_hardware(br->usb)) {
         BLOG("WARNING: hardware init failed after arrival");
@@ -3344,6 +3331,16 @@ static bool device_open_and_init(bridge_t *br)
         maybe_start_guided_mode(br);
     }
     return true;
+}
+
+// Detach the device from all other threads, then close it.
+static void bridge_close_usb(bridge_t *br)
+{
+    pthread_rwlock_wrlock(&g_usb_lifetime_lock);   // waits for writes in progress
+    mk1_device_t *usb = br->usb;
+    br->usb = NULL;
+    pthread_rwlock_unlock(&g_usb_lifetime_lock);
+    mk1_device_close(usb);   // stops the read threads first
 }
 
 static void on_device_arrived(void *ctx)
@@ -3412,15 +3409,14 @@ static void on_device_removed(void *ctx)
         mk1_server_send_device_off(br->srv);
     }
 
-    mk1_device_stop(br->usb);
-    mk1_device_close(br->usb);
-    br->usb = NULL;
+    stop_cat_animation();
+    bridge_close_usb(br);
     g_midi_warned_no_usb = false;
 
     // Reset pad state so stale pressure readings don't linger on reconnect.
     memset(g_prev_pressure, 0, sizeof(g_prev_pressure));
     memset(g_sent_pressure, 0, sizeof(g_sent_pressure));
-    memset(g_led_pad_pressure, 0, sizeof(g_led_pad_pressure));
+    memset(g_above_threshold, 0, sizeof(g_above_threshold));
 }
 
 // ---------------------------------------------------------------------------
@@ -3476,6 +3472,9 @@ int main(int argc, char **argv)
     signal(SIGTERM, sig_handler);
 
     BLOG("mk1-bridge starting");
+    g_led_trace = env_truthy("MK1_LED_TRACE");
+    g_display_flush_queue = dispatch_queue_create("com.dragco.mk1.display-flush",
+                                                  DISPATCH_QUEUE_SERIAL);
     BLOG("display flush scheduler tick=%d ms", g_display_tick_ms);
     BLOG("display partial flush=%s", g_display_partial_flush ? "enabled" : "disabled");
     BLOG("display partial max payload=%zu", g_display_partial_max_payload);
@@ -3543,9 +3542,7 @@ int main(int argc, char **argv)
     }
     stop_cat_animation();
     mk1_hotplug_stop(g_bridge.hotplug);
-    if (g_bridge.srv) {
-        mk1_server_stop(g_bridge.srv);
-    }
+    // Stop USB before the server: the read threads push events into it.
     if (g_bridge.usb) {
         // Clear all LEDs before closing — send both packets so every position is zeroed.
         // Packet A (offset=0x00): pads and scene-row buttons (device positions 0..30).
@@ -3554,8 +3551,11 @@ int main(int argc, char **argv)
         uint8_t packet_b[33] = { 0x0c, 0x1e };
         mk1_device_write_endpoint(g_bridge.usb, 0x01, packet_a, sizeof(packet_a));
         mk1_device_write_endpoint(g_bridge.usb, 0x01, packet_b, sizeof(packet_b));
-        mk1_device_stop(g_bridge.usb);
-        mk1_device_close(g_bridge.usb);
+        bridge_close_usb(&g_bridge);
+    }
+    if (g_bridge.srv) {
+        mk1_server_stop(g_bridge.srv);
+        g_bridge.srv = NULL;
     }
     midi_bridge_stop(&g_bridge);
 

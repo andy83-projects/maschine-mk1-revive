@@ -18,6 +18,8 @@ Userspace driver for the Native Instruments Maschine MK1 on Apple Silicon macOS 
 
 ## Install
 
+Requires Apple Silicon and macOS 26.4 or later.
+
 Download `maschine-mk1-revive-vX.X.X-macos.zip` from [Releases](https://github.com/andy83-projects/maschine-mk1-revive/releases), unzip, and drag **MK1 Revive** to `/Applications`.
 
 Launch **MK1 Revive** — on first launch it automatically installs the LaunchAgent and starts the bridge.
@@ -132,8 +134,22 @@ The MK1 originally required `NIUSBMaschineController.kext` — a kernel extensio
 - Fix phantom Auto Write / Sampling presses when turning screen knob 4
 - Fix stale areas on the displays when several regions update at once
 - Fix group LEDs lighting up along with pad LEDs
+- Fix leftover garbage on the displays when the MK1 connects
+- Fix some LEDs staying lit after the bridge stops
 - Prevent possible crashes when unplugging during a display update and when a log file wraps
-- Fewer USB writes and less work on the main thread; detailed LED/encoder logs are opt-in
+- Fewer USB writes and less work on the main thread; detailed LED/encoder logs are opt-in (`MK1_LED_TRACE`, `MK1_ENCODER_TRACE`)
+
+### v0.3.6 — 2026-04-29
+- No more installer package: unzip, drag **MK1 Revive** to `/Applications` and launch it
+- The app installs its own LaunchAgent on first launch, using its actual location
+
+### v0.3.5 — 2026-04-29
+- Fix installer failing on upgrade while the bridge or menu bar app was running
+
+### v0.3.4 — 2026-04-29
+- Move the bridge binary into `MK1 Revive.app`, so updating no longer needs `sudo`
+- Installer removes the old `/usr/local/bin/mk1-bridge`
+- Fix the uninstaller removing the wrong LaunchAgent path
 
 ### v0.3.3 — 2026-04-24
 - Fix invisible tractor beam in idle animation — grey pixel values render as black on this display; replaced with white alternating scanlines
